@@ -4,8 +4,10 @@
 # Whitelist directories (to allow traversing)
 !*/
 
-# Whitelist scripts and project files
+# Whitelist scripts, tests, and project files
 !*.sh
+!tests/
+!tests/*.sh
 !README.md
 !LICENSE
 !.gitignore
