@@ -6,6 +6,7 @@ Designed for **User-Space** usage (no root required), covering Root CAs, Interme
 ## Features
 
 * **Interactive Main Menu**: Unified entry point (`PKI_SwissKnife.sh`) with safe self-update support (`update` via `git pull --ff-only`).
+* **Standardized VLX_SwissTools Layout**: Tool settings live in `~/.VLX_SwissTools/PKI_SwissKnife/PKI_SwissKnife.conf` (`0600`, `.bak` on change, fail-closed permission/ownership check), while the PKI certificate tree defaults to the visible `~/VLX_SwissTools/PKI_SwissKnife/` directory — prompted on first run and switchable anytime via menu option `10` or `PKI_DIR=...`.
 * **Atomic Operations**: All key, CSR, certificate, keystore, and CRL generations are staged in a temporary directory (cleaned via `EXIT`/`INT`/`TERM` traps) and committed only when every step succeeds — failed operations never corrupt or delete existing certificates.
 * **Root & Intermediate CAs**:
   * Create new CAs, **Renew** existing CAs while keeping the same keypair (extending validity without invalidating signed certificates), or explicitly **Rekey** with timestamped `.bak.<timestamp>` backups.
@@ -68,6 +69,8 @@ Launch the primary entry point without arguments:
 ================================================
   PKI SwissKnife - Main Menu
 ================================================
+  Workspace: ~/VLX_SwissTools/PKI_SwissKnife
+------------------------------------------------
    1) Create / Renew Root CA
    2) Create / Renew Intermediate CA
    3) Create / Renew HTTPS/TLS Cert (Server)
@@ -77,7 +80,8 @@ Launch the primary entry point without arguments:
    7) Inventory & Verify Certificates
    8) Revoke Certificate & Generate CRL
    9) Check HTTPS Certificate Expiry (host:port)
-  10) Update Suite (git pull --ff-only)
+  10) Configure PKI Directory
+  11) Update Suite (git pull --ff-only)
    q) Exit
 ================================================
 ```
@@ -103,11 +107,11 @@ Environment variable overrides:
 KEY_TYPE="rsa" RSA_BITS="4096" DEFAULT_C="US" DEFAULT_O="AcmeCorp" LEAF_DAYS="365" ./PKI_SwissKnife.sh
 ```
 
-Supported variables: `KEY_TYPE` (`ec`|`rsa`), `EC_CURVE`, `RSA_BITS`, `DIGEST`, `DEFAULT_C`, `DEFAULT_O`, `ROOT_DAYS`, `INTER_DAYS`, `LEAF_DAYS`, `CRL_DAYS`.
+Supported variables: `PKI_DIR`, `PKI_CONF_FILE`, `VLX_CONF_HOME`, `VLX_DATA_HOME`, `KEY_TYPE` (`ec`|`rsa`), `EC_CURVE`, `RSA_BITS`, `DIGEST`, `DEFAULT_C`, `DEFAULT_O`, `ROOT_DAYS`, `INTER_DAYS`, `LEAF_DAYS`, `CRL_DAYS`.
 
 ### Updating
 
-Update to the latest version via `git pull --ff-only` (from CLI or main menu option `10`):
+Update to the latest version via `git pull --ff-only` (from CLI or main menu option `11`):
 
 ```bash
 ./PKI_SwissKnife.sh update
@@ -123,19 +127,24 @@ Update to the latest version via `git pull --ff-only` (from CLI or main menu opt
 
 ## Directory Structure
 
-PKI artifacts are generated in the current working directory (updating existing files creates timestamped `.bak.<timestamp>` backups):
+Code and runtime data are strictly separated (overridable via `VLX_CONF_HOME`, `VLX_DATA_HOME`, `PKI_CONF_FILE`, or `PKI_DIR`):
 
 ```text
-PKI_SwissKnife/
-├── PKI_SwissKnife.sh           # Main menu & CLI entrypoint
-├── tests/                      # Automated test suite
-│   ├── run_tests.sh
-│   └── test_pki.sh
-├── certs/                      # Public certificates (.crt), web fullchains (-fullchain.crt), CRLs (.crl) (gitignored)
-├── private/                    # Private keys (.key, dir 0700, files 0600) (gitignored)
-├── keystores/                  # PKCS#12 keystores (.p12, dir 0700, files 0600) (gitignored)
-├── csr/                        # Certificate Signing Requests (.csr) (gitignored)
-└── config/                     # OpenSSL configs (.cnf), CA serials (.srl), CRL databases (ca_db/) (gitignored)
+~/.VLX_SwissTools/PKI_SwissKnife/       # Hidden settings (dir 0700)
+└── PKI_SwissKnife.conf                 # Stores active PKI_DIR (mode 0600, .bak on change)
+
+~/VLX_SwissTools/PKI_SwissKnife/        # Visible PKI workspace (configurable on first run or menu option 10)
+├── certs/                              # Public certificates (.crt), web fullchains (-fullchain.crt), CRLs (.crl)
+├── private/                            # Private keys (.key, dir 0700, files 0600)
+├── keystores/                          # PKCS#12 keystores (.p12, dir 0700, files 0600)
+├── csr/                                # Certificate Signing Requests (.csr)
+└── config/                             # OpenSSL configs (.cnf), CA serials (.srl), CRL databases (ca_db/)
+
+PKI_SwissKnife/                         # Repository (code & tests only)
+├── PKI_SwissKnife.sh                   # Main menu & CLI entrypoint
+└── tests/                              # Automated test suite
+    ├── run_tests.sh
+    └── test_pki.sh
 ```
 
 ## License

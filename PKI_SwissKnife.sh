@@ -41,7 +41,31 @@ _resolve_script_dir() {
 }
 
 SCRIPT_DIR="$(_resolve_script_dir "${BASH_SOURCE[0]}")"
+CALLER_PWD="$PWD"
 
+# Standardized VLX_SwissTools paths:
+# - Hidden config dir: ~/.VLX_SwissTools/PKI_SwissKnife (mode 0700)
+# - Visible data dir:  ~/VLX_SwissTools/PKI_SwissKnife  (configurable via PKI_DIR in .conf)
+VLX_CONF_HOME="${VLX_CONF_HOME:-${HOME}/.VLX_SwissTools}"
+VLX_DATA_HOME="${VLX_DATA_HOME:-${HOME}/VLX_SwissTools}"
+VLX_CONF_DIR="${VLX_CONF_HOME}/PKI_SwissKnife"
+DEFAULT_PKI_DIR="${VLX_DATA_HOME}/PKI_SwissKnife"
+PKI_CONF_FILE="${PKI_CONF_FILE:-${VLX_CONF_DIR}/PKI_SwissKnife.conf}"
+
+# Capture explicit caller environment overrides before loading saved config
+_ENV_PKI_DIR="${PKI_DIR:-}"
+_ENV_KEY_TYPE="${KEY_TYPE:-}"
+_ENV_EC_CURVE="${EC_CURVE:-}"
+_ENV_RSA_BITS="${RSA_BITS:-}"
+_ENV_DIGEST="${DIGEST:-}"
+_ENV_ROOT_DAYS="${ROOT_DAYS:-}"
+_ENV_INTER_DAYS="${INTER_DAYS:-}"
+_ENV_LEAF_DAYS="${LEAF_DAYS:-}"
+_ENV_CRL_DAYS="${CRL_DAYS:-}"
+_ENV_DEFAULT_C="${DEFAULT_C:-}"
+_ENV_DEFAULT_O="${DEFAULT_O:-}"
+
+PKI_DIR="${PKI_DIR:-}"
 KEY_TYPE="${KEY_TYPE:-ec}"
 EC_CURVE="${EC_CURVE:-secp384r1}"
 RSA_BITS="${RSA_BITS:-4096}"
@@ -82,8 +106,181 @@ check_dependencies() {
     fi
 }
 
+check_conf_security() {
+    local target="$1"
+    local perms owner cur_uid
+    perms="$(stat -L -c '%a' "$target" 2>/dev/null || stat -L -f '%Lp' "$target" 2>/dev/null || true)"
+    owner="$(stat -L -c '%u' "$target" 2>/dev/null || stat -L -f '%u' "$target" 2>/dev/null || true)"
+    if [[ -z "$perms" || ! "$perms" =~ ^[0-7]+$ || -z "$owner" || ! "$owner" =~ ^[0-9]+$ ]]; then
+        log_err "Could not verify security attributes (permissions/ownership) of '$target'."
+        exit 1
+    fi
+    cur_uid="$(id -u)"
+    if [[ "$owner" != "$cur_uid" && "$owner" != "0" ]]; then
+        log_err "Refusing to trust config file '$target' owned by UID $owner (expected UID $cur_uid or root)."
+        exit 1
+    fi
+    local mode=$((8#$perms))
+    if (( (mode & 8#022) != 0 )); then
+        log_warn "Config file '$target' is writable by group/others (mode $perms). Tightening to 600..."
+        if ! chmod 600 "$target" 2>/dev/null; then
+            log_err "Refusing to source insecure writable config file '$target' (mode $perms)."
+            exit 1
+        fi
+    fi
+}
+
+expand_user_path() {
+    local p="$1"
+    if [[ "$p" == "~" ]]; then
+        printf '%s' "$HOME"
+    elif [[ "$p" == "~/"* ]]; then
+        printf '%s/%s' "$HOME" "${p#\~/}"
+    else
+        printf '%s' "$p"
+    fi
+}
+
+load_pki_config() {
+    if [[ -f "$PKI_CONF_FILE" ]]; then
+        check_conf_security "$PKI_CONF_FILE"
+        # shellcheck disable=SC1090
+        source "$PKI_CONF_FILE" || {
+            log_err "Failed to load configuration file '$PKI_CONF_FILE'."
+            exit 1
+        }
+        # Explicit environment overrides always take precedence over saved config
+        [[ -n "$_ENV_PKI_DIR" ]]    && PKI_DIR="$_ENV_PKI_DIR"
+        [[ -n "$_ENV_KEY_TYPE" ]]   && KEY_TYPE="$_ENV_KEY_TYPE"
+        [[ -n "$_ENV_EC_CURVE" ]]   && EC_CURVE="$_ENV_EC_CURVE"
+        [[ -n "$_ENV_RSA_BITS" ]]   && RSA_BITS="$_ENV_RSA_BITS"
+        [[ -n "$_ENV_DIGEST" ]]     && DIGEST="$_ENV_DIGEST"
+        [[ -n "$_ENV_ROOT_DAYS" ]]  && ROOT_DAYS="$_ENV_ROOT_DAYS"
+        [[ -n "$_ENV_INTER_DAYS" ]] && INTER_DAYS="$_ENV_INTER_DAYS"
+        [[ -n "$_ENV_LEAF_DAYS" ]]  && LEAF_DAYS="$_ENV_LEAF_DAYS"
+        [[ -n "$_ENV_CRL_DAYS" ]]   && CRL_DAYS="$_ENV_CRL_DAYS"
+        [[ -n "$_ENV_DEFAULT_C" ]]  && DEFAULT_C="$_ENV_DEFAULT_C"
+        [[ -n "$_ENV_DEFAULT_O" ]]  && DEFAULT_O="$_ENV_DEFAULT_O"
+    fi
+}
+
+save_pki_config() {
+    local target_dir="$1"
+    local conf_dir had_conf="false"
+    conf_dir="$(dirname -- "$PKI_CONF_FILE")"
+    [[ -f "$PKI_CONF_FILE" ]] && had_conf="true"
+
+    if ! (
+        umask 077
+        mkdir -p "$conf_dir"
+        chmod 700 "$conf_dir" 2>/dev/null || true
+        tmp_conf="$(mktemp "${conf_dir}/.pki-conf.XXXXXX")"
+        trap 'rm -f "$tmp_conf"' EXIT
+        {
+            printf '# PKI SwissKnife Configuration\n'
+            printf '# Updated on %s\n\n' "$(date)"
+            printf 'PKI_DIR=%q\n' "$target_dir"
+        } > "$tmp_conf"
+        chmod 600 "$tmp_conf"
+        if [[ -f "$PKI_CONF_FILE" ]]; then
+            cp -p "$PKI_CONF_FILE" "${PKI_CONF_FILE}.bak"
+            chmod 600 "${PKI_CONF_FILE}.bak"
+        fi
+        mv -f "$tmp_conf" "$PKI_CONF_FILE"
+        trap - EXIT
+    ); then
+        log_err "Failed to save configuration to '$PKI_CONF_FILE'."
+        return 1
+    fi
+
+    if [[ "$had_conf" == "true" ]]; then
+        log_info "Previous configuration backed up (chmod 600) to: ${PKI_CONF_FILE}.bak"
+    fi
+    log_ok "Configuration saved to: ${PKI_CONF_FILE} (PKI_DIR=${target_dir})"
+}
+
+configure_pki_dir() {
+    local is_first_run="${1:-false}"
+    local cur_dir="${PKI_DIR:-$DEFAULT_PKI_DIR}"
+    local input_dir=""
+
+    if [[ "$is_first_run" == "true" ]]; then
+        print_section "First-Run PKI Workspace Setup"
+        echo "Settings are stored in: ${PKI_CONF_FILE}"
+        echo "Choose where PKI certificates, keys, CSRs, and keystores should be stored."
+    else
+        print_section "Configure PKI Directory"
+        echo "Current PKI Directory: ${cur_dir}"
+    fi
+
+    read -r -p "PKI Workspace Directory [${cur_dir}]: " input_dir || return 1
+    input_dir=$(trim_ws "${input_dir:-$cur_dir}")
+    input_dir=$(expand_user_path "$input_dir")
+    if [[ -z "$input_dir" ]]; then
+        log_err "PKI Directory cannot be empty."
+        return 1
+    fi
+
+    # Resolve relative paths against CALLER_PWD
+    if [[ "$input_dir" != /* ]]; then
+        input_dir="${CALLER_PWD}/${input_dir}"
+    fi
+
+    if ! mkdir -p "$input_dir"; then
+        log_err "Could not create PKI Directory '${input_dir}'."
+        return 1
+    fi
+    local resolved_dir
+    resolved_dir="$(cd -P -- "$input_dir" && pwd)" || {
+        log_err "Could not enter PKI Directory '${input_dir}'."
+        return 1
+    }
+
+    save_pki_config "$resolved_dir" || return 1
+    PKI_DIR="$resolved_dir"
+    cd "$PKI_DIR" || return 1
+    invalidate_ca_cache
+    return 0
+}
+
+activate_pki_workspace() {
+    # 1. Explicit PKI_DIR override via environment (ideal for multi-PKI or isolated test runs)
+    if [[ -n "$_ENV_PKI_DIR" ]]; then
+        local env_dir
+        env_dir=$(expand_user_path "$_ENV_PKI_DIR")
+        [[ "$env_dir" != /* ]] && env_dir="${CALLER_PWD}/${env_dir}"
+        mkdir -p "$env_dir" || { log_err "Could not create PKI_DIR '${env_dir}'."; exit 1; }
+        PKI_DIR="$(cd -P -- "$env_dir" && pwd)" || exit 1
+        cd "$PKI_DIR" || exit 1
+        return 0
+    fi
+
+    # 2. Loaded from ~/.VLX_SwissTools/PKI_SwissKnife/PKI_SwissKnife.conf
+    if [[ -n "${PKI_DIR:-}" ]]; then
+        local cfg_dir
+        cfg_dir=$(expand_user_path "$PKI_DIR")
+        mkdir -p "$cfg_dir" || { log_err "Could not create PKI_DIR '${cfg_dir}'."; exit 1; }
+        PKI_DIR="$(cd -P -- "$cfg_dir" && pwd)" || exit 1
+        cd "$PKI_DIR" || exit 1
+        return 0
+    fi
+
+    # 3. First run (no saved config yet): ask interactively if TTY, otherwise fall back to default
+    if [[ -t 0 ]]; then
+        if ! configure_pki_dir "true"; then
+            log_err "PKI workspace setup cancelled."
+            exit 1
+        fi
+    else
+        mkdir -p "$DEFAULT_PKI_DIR" || { log_err "Could not create default PKI directory '${DEFAULT_PKI_DIR}'."; exit 1; }
+        PKI_DIR="$(cd -P -- "$DEFAULT_PKI_DIR" && pwd)" || exit 1
+        cd "$PKI_DIR" || exit 1
+    fi
+}
+
 init_config() {
     check_dependencies
+    load_pki_config
 
     case "${KEY_TYPE,,}" in
         ec)
@@ -613,6 +810,10 @@ Commands:
   help, -h, --help       Show this help message
 
 Environment overrides:
+  PKI_DIR                PKI workspace directory (default: ${PKI_DIR:-$DEFAULT_PKI_DIR})
+  PKI_CONF_FILE          Configuration file path (default: $PKI_CONF_FILE)
+  VLX_CONF_HOME          Base hidden config dir (default: $VLX_CONF_HOME)
+  VLX_DATA_HOME          Base visible data dir (default: $VLX_DATA_HOME)
   KEY_TYPE               Key algorithm: 'ec' or 'rsa' (current: $KEY_TYPE)
   EC_CURVE               ECDSA curve when KEY_TYPE=ec (current: $EC_CURVE)
   RSA_BITS               RSA key size when KEY_TYPE=rsa (current: $RSA_BITS)
@@ -2276,6 +2477,10 @@ import_signed_cert() {
     local src_crt=""
     read -r -p "Path to signed certificate file (.crt/.pem): " src_crt || return
     src_crt=$(trim_ws "$src_crt")
+    src_crt=$(expand_user_path "$src_crt")
+    if [[ ! -f "$src_crt" && "$src_crt" != /* && -f "${CALLER_PWD}/${src_crt}" ]]; then
+        src_crt="${CALLER_PWD}/${src_crt}"
+    fi
     if [[ ! -f "$src_crt" ]]; then
         log_err "File '${src_crt}' not found."
         return 1
@@ -2643,6 +2848,8 @@ EOF
 
 show_menu() {
     print_header "PKI SwissKnife - Main Menu"
+    echo "  Workspace: ${PKI_DIR}"
+    echo "------------------------------------------------"
     echo "   1) Create / Renew Root CA"
     echo "   2) Create / Renew Intermediate CA"
     echo "   3) Create / Renew HTTPS/TLS Cert (Server)"
@@ -2652,10 +2859,11 @@ show_menu() {
     echo "   7) Inventory & Verify Certificates"
     echo "   8) Revoke Certificate & Generate CRL"
     echo "   9) Check HTTPS Certificate Expiry (host:port)"
-    echo "  10) Update Suite (git pull --ff-only)"
+    echo "  10) Configure PKI Directory"
+    echo "  11) Update Suite (git pull --ff-only)"
     echo "   q) Exit"
     echo "================================================"
-    IFS= read -r -p "Select an option [1-10, q]: " opt
+    IFS= read -r -p "Select an option [1-11, q]: " opt
 }
 
 # --- Main Logic ---
@@ -2695,6 +2903,7 @@ if (( $# > 0 )); then
             ;;
     esac
 else
+    activate_pki_workspace
     while true; do
         opt=""
         if ! show_menu; then
@@ -2724,7 +2933,8 @@ else
                     check_cert "$port_in" "$host_in"
                 fi
                 ;;
-            10) update_repo "true" ;;
+            10) configure_pki_dir "false" ;;
+            11) update_repo "true" ;;
             [Qq])
                 echo "Exiting..."
                 exit 0

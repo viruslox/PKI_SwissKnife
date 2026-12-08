@@ -132,6 +132,9 @@ fi
 
 TMPD=$(mktemp -d)
 trap 'rm -rf "$TMPD"' EXIT
+export VLX_CONF_HOME="${TMPD}/vlx_conf"
+export VLX_DATA_HOME="${TMPD}/vlx_data"
+export PKI_DIR="$TMPD"
 cd "$TMPD" || exit 1
 
 # 1. CLI help, env validation, invalid port, EOF exit
@@ -389,6 +392,21 @@ OUT=$(run_pty "KEY_TYPE=rsa" "RSA_BITS=2048" -- 1 c RsaRoot n n q)
 TXT=$(openssl x509 -in certs/RsaRoot.crt -noout -text)
 assert_contains "$TXT" "rsaEncryption" "RSA mode generates RSA key"
 assert_contains "$TXT" "sha256WithRSAEncryption" "RSA mode uses SHA-256"
+
+# 21. VLX_SwissTools default workspace setup (first-run prompt + ~/.VLX_SwissTools conf + .bak on update)
+VLX_TEST_CONF="${TMPD}/vlx_first_conf"
+VLX_TEST_DATA="${TMPD}/vlx_first_data"
+CUSTOM_PKI="${TMPD}/custom_pki_tree"
+OUT=$(PKI_DIR="" run_pty "VLX_CONF_HOME=${VLX_TEST_CONF}" "VLX_DATA_HOME=${VLX_TEST_DATA}" -- "" 1 "VlxRoot" n n q)
+CONF_F="${VLX_TEST_CONF}/PKI_SwissKnife/PKI_SwissKnife.conf"
+assert_file "$CONF_F" "First-run creates VLX_CONF_HOME/PKI_SwissKnife/PKI_SwissKnife.conf" "$OUT"
+assert_eq "$(file_mode "$CONF_F")" "600" "PKI_SwissKnife.conf mode 0600"
+assert_file "${VLX_TEST_DATA}/PKI_SwissKnife/certs/VlxRoot.crt" "Cert stored in visible VLX_DATA_HOME/PKI_SwissKnife/certs/" "$OUT"
+
+OUT=$(PKI_DIR="" run_pty "VLX_CONF_HOME=${VLX_TEST_CONF}" "VLX_DATA_HOME=${VLX_TEST_DATA}" -- 10 "$CUSTOM_PKI" q)
+assert_file "${CONF_F}.bak" "Changing PKI Directory backs up previous config to .conf.bak" "$OUT"
+assert_eq "$(file_mode "${CONF_F}.bak")" "600" "PKI_SwissKnife.conf.bak mode 0600"
+assert_contains "$(cat "$CONF_F")" "$CUSTOM_PKI" "PKI_SwissKnife.conf updated to custom PKI_DIR"
 
 echo ""
 echo "ALL ${PASSED} ASSERTIONS PASSED!"
