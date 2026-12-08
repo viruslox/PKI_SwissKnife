@@ -24,7 +24,7 @@ Designed for **User-Space** usage (no root required), covering Root CAs, Interme
   * Exports web fullchains (`certs/<name>-fullchain.crt`, leaf + intermediates only per RFC 8446).
   * Exports PKCS#12 keystores (`keystores/<name>.p12`, directory mode `0700`, file mode `0600`) with the full CA chain embedded.
 * **Inventory & Verification**: Lists all CAs and leaf certificates with type, status (`VALID` / `EXPIRING` / `EXPIRED` / `FUTURE` / `REVOKED` / `CORRUPT`), and chain verification result (including CRL checks along the entire chain, propagating revoked Intermediate CAs to child certificates).
-* **Revocation & CRL**: Revoke leaf or intermediate certificates and generate/update `certs/<CA>.crl` (with `authorityKeyIdentifier`).
+* **Revocation & CRL**: Revoke leaf or intermediate certificates, generate/refresh `certs/<CA>.crl` (with `authorityKeyIdentifier`), and cryptographically verify CRL signatures before applying revocation checks.
 * **Live Endpoint Expiry Check**: Inspect live TLS endpoints (`host:port`, IPv4, or `[IPv6]:port`) with timeout, `notBefore`/`notAfter` checks, and conditional SNI.
 * **Secure, Configurable Defaults**:
   * **Algorithm**: ECDSA (`secp384r1`) with SHA-384 and RFC-compliant `keyUsage` (`digitalSignature`). Optional RSA mode (`KEY_TYPE=rsa`, default 4096-bit, SHA-256).
@@ -39,7 +39,7 @@ Designed for **User-Space** usage (no root required), covering Root CAs, Interme
   * Ubuntu/Debian: `sudo apt install openssl`
   * RHEL/CentOS/Fedora: `sudo dnf install openssl`
   * macOS: `brew install openssl` (ensure Homebrew's `openssl` precedes system LibreSSL in `PATH`, as LibreSSL lacks some OpenSSL 3 flags).
-* Standard utilities: `date`, `grep`, `mktemp`, `sed`, `tr`
+* Standard utilities: `awk`, `date`, `grep`, `id`, `mktemp`, `sed`, `stat`, `tr`
 * Optional utilities: `timeout` (live endpoint check timeout), `git` (self-update), `script` from `util-linux` (automated PTY test suite)
 
 ## Installation

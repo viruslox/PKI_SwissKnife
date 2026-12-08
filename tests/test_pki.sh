@@ -93,7 +93,7 @@ run_pty() {
     cmd_str+=" $(printf '%q' "$SCRIPT")"
 
     local out_file
-    out_file=$(mktemp)
+    out_file=$(mktemp "${TMPD:-/tmp}/pty.XXXXXX")
 
     (
         sleep 0.15
@@ -172,10 +172,35 @@ else
     pass "Empty host ':443' rejected"
 fi
 
+if "$SCRIPT" https "[:::1]:443" >/dev/null 2>&1; then
+    fail "Invalid bracketed IPv6 '[:::1]:443' should be rejected"
+else
+    pass "Invalid bracketed IPv6 '[:::1]:443' rejected"
+fi
+
+if "$SCRIPT" https "https://example.com:443" >/dev/null 2>&1; then
+    fail "URL scheme in https host should be rejected"
+else
+    pass "URL scheme in https host rejected"
+fi
+
 if "$SCRIPT" </dev/null >/dev/null 2>&1; then
     pass "Interactive EOF exits cleanly"
 else
     fail "Interactive EOF should exit 0"
+fi
+
+# Non-TTY EOF without PKI_DIR/PKI_CONF_FILE must NOT create default PKI dir on disk
+FRESH_NOTTY_CONF="${TMPD}/notty_conf"
+FRESH_NOTTY_DATA="${TMPD}/notty_data"
+if PKI_DIR="" VLX_CONF_HOME="$FRESH_NOTTY_CONF" VLX_DATA_HOME="$FRESH_NOTTY_DATA" "$SCRIPT" </dev/null >/dev/null 2>&1; then
+    if [[ ! -d "${FRESH_NOTTY_DATA}/PKI_SwissKnife" ]]; then
+        pass "Non-TTY EOF without config does not pre-create default PKI_DIR"
+    else
+        fail "Non-TTY EOF erroneously created ${FRESH_NOTTY_DATA}/PKI_SwissKnife"
+    fi
+else
+    fail "Non-TTY EOF without config should exit 0"
 fi
 
 # 2. Fail fast when creating leaf or intermediate with NO CA existing
@@ -258,6 +283,8 @@ OUT=$(run_pty -- 3 c "999.999.999.999" q)
 assert_contains "$OUT" "malformed IPv4" "Numeric-only invalid IPv4 rejected"
 OUT=$(run_pty -- 3 c "app-fullchain" q)
 assert_contains "$OUT" "reserved suffix" "Reserved -fullchain name suffix rejected"
+OUT=$(run_pty -- 3 c "a.-b.lan" q)
+assert_contains "$OUT" "not a valid hostname" "Per-label leading hyphen 'a.-b.lan' rejected"
 OUT=$(run_pty -- 3 c "bad.lan" n a 1 'foo$bar.lan' a 1 '*.*.bad.lan' a 2 ':::bad' d 3 n n q)
 assert_contains "$OUT" "not a valid DNS SAN" "Invalid DNS SANs (\$ and *.*) rejected"
 assert_contains "$OUT" "not a valid IPv4 or IPv6" "Malformed IPv6 rejected in SAN prompt"
@@ -393,7 +420,7 @@ TXT=$(openssl x509 -in certs/RsaRoot.crt -noout -text)
 assert_contains "$TXT" "rsaEncryption" "RSA mode generates RSA key"
 assert_contains "$TXT" "sha256WithRSAEncryption" "RSA mode uses SHA-256"
 
-# 21. VLX_SwissTools default workspace setup (first-run prompt + ~/.VLX_SwissTools conf + .bak on update)
+# 21. VLX_SwissTools default workspace setup (first-run prompt + ~/.VLX_SwissTools conf + .bak on update + preserves extra keys + cancel/no-op)
 VLX_TEST_CONF="${TMPD}/vlx_first_conf"
 VLX_TEST_DATA="${TMPD}/vlx_first_data"
 CUSTOM_PKI="${TMPD}/custom_pki_tree"
@@ -403,10 +430,52 @@ assert_file "$CONF_F" "First-run creates VLX_CONF_HOME/PKI_SwissKnife/PKI_SwissK
 assert_eq "$(file_mode "$CONF_F")" "600" "PKI_SwissKnife.conf mode 0600"
 assert_file "${VLX_TEST_DATA}/PKI_SwissKnife/certs/VlxRoot.crt" "Cert stored in visible VLX_DATA_HOME/PKI_SwissKnife/certs/" "$OUT"
 
+# Add a custom non-PKI_DIR setting to conf, verify option 10 preserves it across PKI_DIR update
+echo "DEFAULT_O='PreservedOrg'" >> "$CONF_F"
 OUT=$(PKI_DIR="" run_pty "VLX_CONF_HOME=${VLX_TEST_CONF}" "VLX_DATA_HOME=${VLX_TEST_DATA}" -- 10 "$CUSTOM_PKI" q)
 assert_file "${CONF_F}.bak" "Changing PKI Directory backs up previous config to .conf.bak" "$OUT"
 assert_eq "$(file_mode "${CONF_F}.bak")" "600" "PKI_SwissKnife.conf.bak mode 0600"
 assert_contains "$(cat "$CONF_F")" "$CUSTOM_PKI" "PKI_SwissKnife.conf updated to custom PKI_DIR"
+assert_contains "$(cat "$CONF_F")" "DEFAULT_O='PreservedOrg'" "Option 10 preserves non-PKI_DIR settings in conf"
+
+# Option 10: 'q' cancels cleanly (does not create ./q), and Enter on same dir makes no changes
+OUT=$(PKI_DIR="" run_pty "VLX_CONF_HOME=${VLX_TEST_CONF}" "VLX_DATA_HOME=${VLX_TEST_DATA}" -- 10 q 10 "" q)
+assert_contains "$OUT" "Operation cancelled." "Option 10 supports 'q' cancel"
+assert_contains "$OUT" "No changes made." "Option 10 Enter on unchanged dir does not rewrite conf"
+assert_contains "$OUT" "Workspace: ${CUSTOM_PKI}" "Subsequent run automatically loads updated PKI_DIR from conf"
+if [[ -d "${TMPD}/q" || -d "${CUSTOM_PKI}/q" ]]; then
+    fail "Cancelling option 10 with 'q' created a 'q' directory!"
+else
+    pass "Cancelling option 10 with 'q' created no directory"
+fi
+
+# 22. check_conf_security is fail-closed on 0666 and symlinked PKI_CONF_FILE
+chmod 666 "$CONF_F"
+if PKI_CONF_FILE="$CONF_F" "$SCRIPT" help >/dev/null 2>&1; then
+    fail "World-writable PKI_CONF_FILE (0666) MUST be refused"
+else
+    pass "World-writable PKI_CONF_FILE (0666) refused fail-closed"
+fi
+chmod 600 "$CONF_F"
+
+ln -s "$CONF_F" "${TMPD}/linked.conf"
+if PKI_CONF_FILE="${TMPD}/linked.conf" "$SCRIPT" help >/dev/null 2>&1; then
+    fail "Symlinked PKI_CONF_FILE MUST be refused"
+else
+    pass "Symlinked PKI_CONF_FILE refused fail-closed"
+fi
+
+# 23. Relative PKI_CONF_FILE works cleanly
+REL_CONF_OUT=$(cd "$TMPD" && PKI_CONF_FILE="vlx_first_conf/PKI_SwissKnife/PKI_SwissKnife.conf" "$SCRIPT" help)
+assert_contains "$REL_CONF_OUT" "PreservedOrg" "Relative PKI_CONF_FILE resolves against CALLER_PWD and loads config"
+
+# 24. Read-only conf directory causes save_pki_config to report failure cleanly (no masked exit code)
+RO_CONF_DIR="${TMPD}/ro_conf_dir"
+mkdir -p "$RO_CONF_DIR"
+chmod 500 "$RO_CONF_DIR"
+OUT=$(PKI_DIR="" run_pty "PKI_CONF_FILE=${RO_CONF_DIR}/PKI_SwissKnife.conf" "VLX_DATA_HOME=${VLX_TEST_DATA}" -- "" q)
+chmod 700 "$RO_CONF_DIR"
+assert_contains "$OUT" "Failed to save configuration" "save_pki_config reports error cleanly on read-only conf dir"
 
 echo ""
 echo "ALL ${PASSED} ASSERTIONS PASSED!"

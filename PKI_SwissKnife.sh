@@ -43,14 +43,70 @@ _resolve_script_dir() {
 SCRIPT_DIR="$(_resolve_script_dir "${BASH_SOURCE[0]}")"
 CALLER_PWD="$PWD"
 
+# Resolve HOME safely for minimal/cron/systemd environments under set -u
+if [[ -z "${HOME:-}" ]]; then
+    HOME="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)"
+fi
+
+expand_user_path() {
+    local p="$1"
+    local home_dir="${HOME:-}"
+    if [[ "$p" == "~" && -n "$home_dir" ]]; then
+        printf '%s' "$home_dir"
+    elif [[ "$p" == "~/"* && -n "$home_dir" ]]; then
+        printf '%s/%s' "${home_dir%/}" "${p#\~/}"
+    else
+        printf '%s' "$p"
+    fi
+}
+
+# Canonicalize any path against CALLER_PWD without dereferencing leaf symlinks
+canonicalize_path() {
+    local target
+    target="$(expand_user_path "$1")"
+    [[ -z "$target" ]] && return 0
+    if [[ "$target" != /* ]]; then
+        target="${CALLER_PWD%/}/${target}"
+    fi
+    if command -v realpath >/dev/null 2>&1; then
+        local rp=""
+        rp="$(realpath -s -m -- "$target" 2>/dev/null || true)"
+        if [[ -n "$rp" ]]; then
+            printf '%s' "$rp"
+            return 0
+        fi
+    fi
+    local cur="$target" suffix="" base real_cur
+    while [[ "$cur" != "/" && ( ! -d "$cur" || -L "$cur" ) ]]; do
+        base="$(basename -- "$cur")"
+        suffix="${suffix:+/${suffix}}"
+        suffix="${base}${suffix}"
+        cur="$(dirname -- "$cur")"
+    done
+    real_cur="$(cd -P -- "$cur" 2>/dev/null && pwd || printf '%s' "$cur")"
+    if [[ -z "$suffix" ]]; then
+        printf '%s' "$real_cur"
+    elif [[ "$real_cur" == "/" ]]; then
+        printf '/%s' "$suffix"
+    else
+        printf '%s/%s' "$real_cur" "$suffix"
+    fi
+}
+
 # Standardized VLX_SwissTools paths:
 # - Hidden config dir: ~/.VLX_SwissTools/PKI_SwissKnife (mode 0700)
 # - Visible data dir:  ~/VLX_SwissTools/PKI_SwissKnife  (configurable via PKI_DIR in .conf)
-VLX_CONF_HOME="${VLX_CONF_HOME:-${HOME}/.VLX_SwissTools}"
-VLX_DATA_HOME="${VLX_DATA_HOME:-${HOME}/VLX_SwissTools}"
+if [[ -z "${VLX_CONF_HOME:-}" || -z "${VLX_DATA_HOME:-}" ]]; then
+    if [[ -z "${HOME:-}" ]]; then
+        log_err "HOME is unset and VLX_CONF_HOME/VLX_DATA_HOME are not configured."
+        exit 1
+    fi
+fi
+VLX_CONF_HOME="$(canonicalize_path "${VLX_CONF_HOME:-${HOME}/.VLX_SwissTools}")"
+VLX_DATA_HOME="$(canonicalize_path "${VLX_DATA_HOME:-${HOME}/VLX_SwissTools}")"
 VLX_CONF_DIR="${VLX_CONF_HOME}/PKI_SwissKnife"
 DEFAULT_PKI_DIR="${VLX_DATA_HOME}/PKI_SwissKnife"
-PKI_CONF_FILE="${PKI_CONF_FILE:-${VLX_CONF_DIR}/PKI_SwissKnife.conf}"
+PKI_CONF_FILE="$(canonicalize_path "${PKI_CONF_FILE:-${VLX_CONF_DIR}/PKI_SwissKnife.conf}")"
 
 # Capture explicit caller environment overrides before loading saved config
 _ENV_PKI_DIR="${PKI_DIR:-}"
@@ -78,7 +134,6 @@ DEFAULT_O="${DEFAULT_O:-MyOrganization}"
 
 # Global state populated by helper functions
 STAGING_DIR=""
-VERIFY_WORK_DIR=""
 CONF_C=""
 CONF_O=""
 SAN_BLOCK=""
@@ -108,9 +163,15 @@ check_dependencies() {
 
 check_conf_security() {
     local target="$1"
+
+    if [[ -L "$target" ]]; then
+        log_err "Refusing to trust symlinked config file '$target'."
+        exit 1
+    fi
+
     local perms owner cur_uid
-    perms="$(stat -L -c '%a' "$target" 2>/dev/null || stat -L -f '%Lp' "$target" 2>/dev/null || true)"
-    owner="$(stat -L -c '%u' "$target" 2>/dev/null || stat -L -f '%u' "$target" 2>/dev/null || true)"
+    perms="$(stat -c '%a' "$target" 2>/dev/null || stat -f '%Lp' "$target" 2>/dev/null || true)"
+    owner="$(stat -c '%u' "$target" 2>/dev/null || stat -f '%u' "$target" 2>/dev/null || true)"
     if [[ -z "$perms" || ! "$perms" =~ ^[0-7]+$ || -z "$owner" || ! "$owner" =~ ^[0-9]+$ ]]; then
         log_err "Could not verify security attributes (permissions/ownership) of '$target'."
         exit 1
@@ -122,27 +183,17 @@ check_conf_security() {
     fi
     local mode=$((8#$perms))
     if (( (mode & 8#022) != 0 )); then
-        log_warn "Config file '$target' is writable by group/others (mode $perms). Tightening to 600..."
-        if ! chmod 600 "$target" 2>/dev/null; then
-            log_err "Refusing to source insecure writable config file '$target' (mode $perms)."
-            exit 1
-        fi
+        log_err "Refusing to trust group/world-writable config file '$target' (mode $perms). Inspect its contents and run: chmod 600 '$target'"
+        exit 1
     fi
-}
-
-expand_user_path() {
-    local p="$1"
-    if [[ "$p" == "~" ]]; then
-        printf '%s' "$HOME"
-    elif [[ "$p" == "~/"* ]]; then
-        printf '%s/%s' "$HOME" "${p#\~/}"
-    else
-        printf '%s' "$p"
+    if (( (mode & 8#044) != 0 )); then
+        log_warn "Config file '$target' is readable by group/others (mode $perms). Tightening to 600..."
+        chmod 600 "$target" 2>/dev/null || log_warn "Could not tighten permissions on '$target'."
     fi
 }
 
 load_pki_config() {
-    if [[ -f "$PKI_CONF_FILE" ]]; then
+    if [[ -f "$PKI_CONF_FILE" || -L "$PKI_CONF_FILE" ]]; then
         check_conf_security "$PKI_CONF_FILE"
         # shellcheck disable=SC1090
         source "$PKI_CONF_FILE" || {
@@ -170,24 +221,61 @@ save_pki_config() {
     conf_dir="$(dirname -- "$PKI_CONF_FILE")"
     [[ -f "$PKI_CONF_FILE" ]] && had_conf="true"
 
+    if [[ -L "$PKI_CONF_FILE" ]]; then
+        log_err "Refusing to overwrite symlinked config file '$PKI_CONF_FILE'."
+        return 1
+    fi
+
     if ! (
         umask 077
-        mkdir -p "$conf_dir"
-        chmod 700 "$conf_dir" 2>/dev/null || true
-        tmp_conf="$(mktemp "${conf_dir}/.pki-conf.XXXXXX")"
-        trap 'rm -f "$tmp_conf"' EXIT
-        {
-            printf '# PKI SwissKnife Configuration\n'
-            printf '# Updated on %s\n\n' "$(date)"
-            printf 'PKI_DIR=%q\n' "$target_dir"
-        } > "$tmp_conf"
-        chmod 600 "$tmp_conf"
-        if [[ -f "$PKI_CONF_FILE" ]]; then
-            cp -p "$PKI_CONF_FILE" "${PKI_CONF_FILE}.bak"
-            chmod 600 "${PKI_CONF_FILE}.bak"
+        if [[ ! -d "$conf_dir" ]]; then
+            mkdir -p "$conf_dir" && chmod 700 "$conf_dir" || exit 1
+        elif [[ -O "$conf_dir" ]]; then
+            chmod go-rwx "$conf_dir" 2>/dev/null || true
         fi
-        mv -f "$tmp_conf" "$PKI_CONF_FILE"
-        trap - EXIT
+
+        tmp_conf="$(mktemp "${conf_dir}/.pki-conf.XXXXXX")" || exit 1
+        tmp_bak=""
+        trap 'rm -f "$tmp_conf" "$tmp_bak"' EXIT
+
+        quoted_dir="$(printf '%q' "$target_dir")"
+        if [[ -f "$PKI_CONF_FILE" ]]; then
+            # Preserve existing comments and non-PKI_DIR settings; update PKI_DIR in place or append
+            NEW_PKI_LINE="PKI_DIR=${quoted_dir}" awk '
+                BEGIN { updated = 0 }
+                /^[[:space:]]*(export[[:space:]]+)?PKI_DIR=/ {
+                    if (!updated) {
+                        print ENVIRON["NEW_PKI_LINE"]
+                        updated = 1
+                    }
+                    next
+                }
+                { print }
+                END {
+                    if (!updated) {
+                        print ENVIRON["NEW_PKI_LINE"]
+                    }
+                }
+            ' "$PKI_CONF_FILE" > "$tmp_conf" || exit 1
+        else
+            {
+                printf '# PKI SwissKnife Configuration\n'
+                printf '# Updated on %s\n\n' "$(date)"
+                printf 'PKI_DIR=%s\n' "$quoted_dir"
+            } > "$tmp_conf" || exit 1
+        fi
+        chmod 600 "$tmp_conf" || exit 1
+
+        if [[ -f "$PKI_CONF_FILE" ]]; then
+            tmp_bak="$(mktemp "${conf_dir}/.pki-bak.XXXXXX")" || exit 1
+            cat -- "$PKI_CONF_FILE" > "$tmp_bak" || exit 1
+            chmod 600 "$tmp_bak" || exit 1
+            mv -f -- "$tmp_bak" "${PKI_CONF_FILE}.bak" || exit 1
+            tmp_bak=""
+        fi
+
+        mv -f -- "$tmp_conf" "$PKI_CONF_FILE" || exit 1
+        tmp_conf=""
     ); then
         log_err "Failed to save configuration to '$PKI_CONF_FILE'."
         return 1
@@ -208,22 +296,28 @@ configure_pki_dir() {
         print_section "First-Run PKI Workspace Setup"
         echo "Settings are stored in: ${PKI_CONF_FILE}"
         echo "Choose where PKI certificates, keys, CSRs, and keystores should be stored."
+        read -r -p "PKI Workspace Directory [${cur_dir}]: " input_dir || return 1
     else
         print_section "Configure PKI Directory"
         echo "Current PKI Directory: ${cur_dir}"
+        read -r -p "PKI Workspace Directory [${cur_dir}] ('q' to cancel): " input_dir || return 1
     fi
 
-    read -r -p "PKI Workspace Directory [${cur_dir}]: " input_dir || return 1
-    input_dir=$(trim_ws "${input_dir:-$cur_dir}")
-    input_dir=$(expand_user_path "$input_dir")
-    if [[ -z "$input_dir" ]]; then
-        log_err "PKI Directory cannot be empty."
+    input_dir=$(trim_ws "$input_dir")
+    if [[ "$is_first_run" != "true" && ( "$input_dir" == "q" || "$input_dir" == "Q" ) ]]; then
+        echo "Operation cancelled."
+        return 0
+    fi
+    input_dir="${input_dir:-$cur_dir}"
+    input_dir="$(canonicalize_path "$input_dir")"
+    if [[ -z "$input_dir" || "$input_dir" == "/" ]]; then
+        log_err "Invalid PKI Directory '${input_dir}'."
         return 1
     fi
 
-    # Resolve relative paths against CALLER_PWD
-    if [[ "$input_dir" != /* ]]; then
-        input_dir="${CALLER_PWD}/${input_dir}"
+    if [[ "$is_first_run" != "true" && "$input_dir" == "$PKI_DIR" && -f "$PKI_CONF_FILE" ]]; then
+        log_info "No changes made."
+        return 0
     fi
 
     if ! mkdir -p "$input_dir"; then
@@ -247,8 +341,7 @@ activate_pki_workspace() {
     # 1. Explicit PKI_DIR override via environment (ideal for multi-PKI or isolated test runs)
     if [[ -n "$_ENV_PKI_DIR" ]]; then
         local env_dir
-        env_dir=$(expand_user_path "$_ENV_PKI_DIR")
-        [[ "$env_dir" != /* ]] && env_dir="${CALLER_PWD}/${env_dir}"
+        env_dir="$(canonicalize_path "$_ENV_PKI_DIR")"
         mkdir -p "$env_dir" || { log_err "Could not create PKI_DIR '${env_dir}'."; exit 1; }
         PKI_DIR="$(cd -P -- "$env_dir" && pwd)" || exit 1
         cd "$PKI_DIR" || exit 1
@@ -258,23 +351,25 @@ activate_pki_workspace() {
     # 2. Loaded from ~/.VLX_SwissTools/PKI_SwissKnife/PKI_SwissKnife.conf
     if [[ -n "${PKI_DIR:-}" ]]; then
         local cfg_dir
-        cfg_dir=$(expand_user_path "$PKI_DIR")
+        cfg_dir="$(canonicalize_path "$PKI_DIR")"
         mkdir -p "$cfg_dir" || { log_err "Could not create PKI_DIR '${cfg_dir}'."; exit 1; }
         PKI_DIR="$(cd -P -- "$cfg_dir" && pwd)" || exit 1
         cd "$PKI_DIR" || exit 1
         return 0
     fi
 
-    # 3. First run (no saved config yet): ask interactively if TTY, otherwise fall back to default
+    # 3. First run (no saved config yet): ask interactively if TTY; otherwise defer creation until an operation runs
     if [[ -t 0 ]]; then
         if ! configure_pki_dir "true"; then
             log_err "PKI workspace setup cancelled."
             exit 1
         fi
     else
-        mkdir -p "$DEFAULT_PKI_DIR" || { log_err "Could not create default PKI directory '${DEFAULT_PKI_DIR}'."; exit 1; }
-        PKI_DIR="$(cd -P -- "$DEFAULT_PKI_DIR" && pwd)" || exit 1
-        cd "$PKI_DIR" || exit 1
+        PKI_DIR="$DEFAULT_PKI_DIR"
+        if [[ -d "$PKI_DIR" ]]; then
+            PKI_DIR="$(cd -P -- "$PKI_DIR" && pwd)" || exit 1
+            cd "$PKI_DIR" || exit 1
+        fi
     fi
 }
 
@@ -339,18 +434,20 @@ cleanup_staging() {
         rm -rf "$STAGING_DIR"
     fi
     STAGING_DIR=""
-    if [[ -n "${VERIFY_WORK_DIR:-}" && -d "$VERIFY_WORK_DIR" ]]; then
-        rm -rf "$VERIFY_WORK_DIR"
-    fi
-    VERIFY_WORK_DIR=""
 }
 
 begin_staging() {
     cleanup_staging
-    STAGING_DIR=$(mktemp -d) || {
-        log_err "Could not create temporary staging directory."
-        return 1
-    }
+    # Prefer staging inside PKI_DIR so commits are same-filesystem atomic renames
+    if [[ -n "${PKI_DIR:-}" && -d "$PKI_DIR" && -w "$PKI_DIR" ]]; then
+        STAGING_DIR=$(mktemp -d "${PKI_DIR}/.staging.XXXXXX") || STAGING_DIR=""
+    fi
+    if [[ -z "$STAGING_DIR" ]]; then
+        STAGING_DIR=$(mktemp -d) || {
+            log_err "Could not create temporary staging directory."
+            return 1
+        }
+    fi
     chmod 700 "$STAGING_DIR"
 }
 
@@ -565,8 +662,8 @@ validate_name() {
             log_err "'${name}' looks like a malformed IPv4 address (no leading zeros, octets 0-255)."
             return 1
         fi
-        if [[ ! "$name" =~ ^[A-Za-z0-9._-]+$ ]]; then
-            log_err "Name contains unsupported characters. Allowed: letters, digits, '.', '_', '-' (or a valid IPv4/IPv6 address)."
+        if ! is_valid_dns_san "$name"; then
+            log_err "Name '${name}' is not a valid hostname (allowed: letters, digits, '.', '_', '-'; labels cannot start or end with '-')."
             return 1
         fi
     else
@@ -651,11 +748,15 @@ parse_openssl_date_epoch() {
 backup_existing_files() {
     local ts
     ts=$(date +%Y%m%d_%H%M%S)
-    local f bak
+    local f bak idx
     for f in "$@"; do
         if [[ -f "$f" ]]; then
             bak="${f}.bak.${ts}"
-            [[ -e "$bak" ]] && bak="${f}.bak.${ts}.$$"
+            idx=1
+            while [[ -e "$bak" ]]; do
+                bak="${f}.bak.${ts}.${idx}"
+                ((idx++))
+            done
             if [[ "$f" == private/* ]]; then
                 if ! ( umask 077 && cp -p "$f" "$bak" ); then
                     log_err "Failed to back up '${f}'."
@@ -786,6 +887,24 @@ certs_pubkey_match() {
     [[ -n "$p1" && "$p1" == "$p2" ]]
 }
 
+is_crl_valid_for_ca() {
+    local crl_file="$1"
+    local ca_cert="$2"
+    [[ -f "$crl_file" && -f "$ca_cert" ]] || return 1
+    openssl crl -in "$crl_file" -noout -verify -CAfile "$ca_cert" >/dev/null 2>&1
+}
+
+is_crl_expired() {
+    local crl_file="$1"
+    [[ -f "$crl_file" ]] || return 0
+    local next_upd upd_epoch now_epoch
+    next_upd=$(openssl crl -in "$crl_file" -noout -nextupdate 2>/dev/null | cut -d= -f2)
+    [[ -n "$next_upd" ]] || return 1
+    upd_epoch=$(parse_openssl_date_epoch "$next_upd") || return 1
+    now_epoch=$(date +%s)
+    (( upd_epoch <= now_epoch ))
+}
+
 is_cert_revoked_in_crl() {
     local cert_file="$1"
     local crl_file="$2"
@@ -810,10 +929,10 @@ Commands:
   help, -h, --help       Show this help message
 
 Environment overrides:
-  PKI_DIR                PKI workspace directory (default: ${PKI_DIR:-$DEFAULT_PKI_DIR})
-  PKI_CONF_FILE          Configuration file path (default: $PKI_CONF_FILE)
-  VLX_CONF_HOME          Base hidden config dir (default: $VLX_CONF_HOME)
-  VLX_DATA_HOME          Base visible data dir (default: $VLX_DATA_HOME)
+  PKI_DIR                PKI workspace directory (current: ${PKI_DIR:-$DEFAULT_PKI_DIR})
+  PKI_CONF_FILE          Configuration file path (current: $PKI_CONF_FILE)
+  VLX_CONF_HOME          Base hidden config dir (current: $VLX_CONF_HOME)
+  VLX_DATA_HOME          Base visible data dir (current: $VLX_DATA_HOME)
   KEY_TYPE               Key algorithm: 'ec' or 'rsa' (current: $KEY_TYPE)
   EC_CURVE               ECDSA curve when KEY_TYPE=ec (current: $EC_CURVE)
   RSA_BITS               RSA key size when KEY_TYPE=rsa (current: $RSA_BITS)
@@ -830,11 +949,14 @@ EOF
 check_cert() {
     local port="${1:-}"
     local host="${2:-localhost}"
+    local from_menu="${3:-false}"
+    local bracketed_ipv6="false"
 
     # Support host:port or [ipv6]:port syntax as first argument
-    if [[ "$port" =~ ^\[([0-9a-fA-F:]+)\]:([0-9]+)$ ]]; then
+    if [[ "$port" =~ ^\[([^\]]+)\]:([0-9]+)$ ]]; then
         host="${BASH_REMATCH[1]}"
         port="${BASH_REMATCH[2]}"
+        bracketed_ipv6="true"
     elif [[ "$port" == *:* ]] && ! is_ipv6 "$port"; then
         host="${port%:*}"
         port="${port##*:}"
@@ -843,15 +965,16 @@ check_cert() {
     host=$(trim_ws "$host")
     port=$(trim_ws "$port")
 
-    if [[ -z "$host" ]]; then
-        log_err "A non-empty host is required."
-        echo "Usage: $(basename "$0") https <port> [host]" >&2
+    if [[ -z "$host" || "$host" == *"://"* || "$host" =~ [[:space:]] ]] \
+        || { [[ "$bracketed_ipv6" == "true" || "$host" == *:* ]] && ! is_ipv6 "$host"; }; then
+        log_err "A valid host (hostname, IPv4, or IPv6) is required (got '${host}')."
+        [[ "$from_menu" != "true" ]] && echo "Usage: $(basename "$0") https <port> [host]" >&2
         return 1
     fi
 
     if [[ -z "$port" ]] || ! is_valid_port "$port"; then
         log_err "A valid port number (1-65535) is required."
-        echo "Usage: $(basename "$0") https <port> [host]" >&2
+        [[ "$from_menu" != "true" ]] && echo "Usage: $(basename "$0") https <port> [host]" >&2
         return 1
     fi
 
@@ -961,6 +1084,22 @@ update_repo() {
 # --- PKI Directory, Metadata & Prompt Helpers ---
 
 ensure_dirs() {
+    if [[ -n "${PKI_DIR:-}" ]]; then
+        if [[ ! -d "$PKI_DIR" ]]; then
+            mkdir -p "$PKI_DIR" || {
+                log_err "Failed to create PKI workspace directory '${PKI_DIR}'."
+                return 1
+            }
+        fi
+        PKI_DIR="$(cd -P -- "$PKI_DIR" && pwd)" || {
+            log_err "Failed to resolve PKI workspace directory '${PKI_DIR}'."
+            return 1
+        }
+        cd "$PKI_DIR" || {
+            log_err "Failed to enter PKI workspace directory '${PKI_DIR}'."
+            return 1
+        }
+    fi
     if ! mkdir -p certs csr config || ! ( umask 077 && mkdir -p private keystores ) || ! chmod 700 private keystores; then
         log_err "Failed to create required PKI directories with secure permissions."
         return 1
@@ -1078,7 +1217,8 @@ ask_subject_details() {
     if [[ "$yn" =~ ^[Yy] ]]; then
         while true; do
             read -r -p "Country (C, 2-letter ISO code) [${def_c}]: " user_c || return 1
-            user_c=$(trim_ws "${user_c:-$def_c}")
+            user_c=$(trim_ws "$user_c")
+            user_c="${user_c:-$def_c}"
             if is_valid_country "$user_c"; then
                 CONF_C=$(printf '%s' "$user_c" | tr '[:lower:]' '[:upper:]')
                 break
@@ -1088,8 +1228,9 @@ ask_subject_details() {
         done
         while true; do
             read -r -p "Organization (O) [${def_o}]: " user_o || return 1
-            user_o=$(trim_ws "${user_o:-$def_o}")
-            if [[ -n "$user_o" && "$user_o" != *$'\n'* && "$user_o" != *$'\r'* ]]; then
+            user_o=$(trim_ws "$user_o")
+            user_o="${user_o:-$def_o}"
+            if [[ -n "$user_o" && "$user_o" != *$'\r'* ]]; then
                 CONF_O="$user_o"
                 break
             fi
@@ -1643,7 +1784,7 @@ resolve_ca_chain() {
                 continue
             fi
             if [[ "${CA_CACHE_SUBJS[$i]}" == "$curr_iss" ]]; then
-                if openssl verify -no_check_time -partial_chain -trusted "certs/${ca_file}" "$current_cert" >/dev/null 2>&1; then
+                if openssl verify -no-CApath -no-CAstore -no-CAfile -no_check_time -partial_chain -trusted "certs/${ca_file}" "$current_cert" >/dev/null 2>&1; then
                     found_ca="$ca_file"
                     break
                 fi
@@ -1683,6 +1824,16 @@ list_eligible_cas() {
         if [[ "$filter" == "signing_leaf" || "$filter" == "signing_inter" ]]; then
             [[ -f "private/${ca_name}.key" ]] || continue
             is_cert_expired "certs/${line}" && continue
+            is_cert_not_yet_valid "certs/${line}" && continue
+            # Exclude revoked Intermediate CAs (check parent CA's verified CRL)
+            local ca_parent ca_parent_crl
+            ca_parent=$(resolve_ca_chain "certs/${line}" | head -n 1 || true)
+            if [[ -n "$ca_parent" ]]; then
+                ca_parent_crl="certs/${ca_parent%.crt}.crl"
+                if is_crl_valid_for_ca "$ca_parent_crl" "certs/${ca_parent}" && is_cert_revoked_in_crl "certs/${line}" "$ca_parent_crl"; then
+                    continue
+                fi
+            fi
             if [[ "$filter" == "signing_inter" ]]; then
                 local pl
                 pl=$(get_ca_pathlen "certs/${line}")
@@ -1794,66 +1945,67 @@ verify_cert_chain() {
         return 1
     fi
 
-    # Check CRL revocation along every verified link in the chain (leaf -> inter -> ... -> root)
+    # Check CRL revocation along every cryptographically verified link in the chain (leaf -> inter -> ... -> root)
     local idx check_target issuer_ca crl_file
     check_target="$cert_file"
     for (( idx = 0; idx < ${#chain[@]}; idx++ )); do
         issuer_ca="${chain[$idx]}"
+        if ! openssl verify -no-CApath -no-CAstore -no-CAfile -no_check_time -partial_chain -trusted "certs/${issuer_ca}" "$check_target" >/dev/null 2>&1; then
+            break
+        fi
         crl_file="certs/${issuer_ca%.crt}.crl"
-        if [[ -f "$crl_file" ]]; then
-            if openssl verify -no-CApath -no-CAstore -no_check_time -partial_chain -trusted "certs/${issuer_ca}" "$check_target" >/dev/null 2>&1; then
-                if is_cert_revoked_in_crl "$check_target" "$crl_file"; then
-                    echo "REVOKED"
-                    return 1
-                fi
+        if [[ -f "$crl_file" ]] && is_crl_valid_for_ca "$crl_file" "certs/${issuer_ca}"; then
+            if is_cert_revoked_in_crl "$check_target" "$crl_file"; then
+                echo "REVOKED"
+                return 1
             fi
         fi
         check_target="certs/${issuer_ca}"
     done
 
-    local work_dir
-    work_dir=$(mktemp -d) || return 1
-    VERIFY_WORK_DIR="$work_dir"
-    local root_f="${work_dir}/root.pem" inter_f="${work_dir}/inter.pem"
-    : > "$root_f"
-    : > "$inter_f"
+    (
+        local work_dir
+        work_dir=$(mktemp -d) || exit 1
+        trap 'rm -rf "$work_dir"' EXIT
+        local root_f="${work_dir}/root.pem" inter_f="${work_dir}/inter.pem"
+        : > "$root_f"
+        : > "$inter_f"
 
-    local cf cs ci has_r="false" has_i="false"
-    for cf in "${chain[@]}"; do
-        cs=$(get_cert_dn_field "certs/${cf}" subject)
-        ci=$(get_cert_dn_field "certs/${cf}" issuer)
-        if [[ -n "$cs" && "$cs" == "$ci" ]]; then
-            cat "certs/${cf}" >> "$root_f"
-            has_r="true"
-        else
-            cat "certs/${cf}" >> "$inter_f"
-            has_i="true"
+        local cf cs ci has_r="false" has_i="false"
+        for cf in "${chain[@]}"; do
+            cs=$(get_cert_dn_field "certs/${cf}" subject)
+            ci=$(get_cert_dn_field "certs/${cf}" issuer)
+            if [[ -n "$cs" && "$cs" == "$ci" ]]; then
+                cat "certs/${cf}" >> "$root_f"
+                has_r="true"
+            else
+                cat "certs/${cf}" >> "$inter_f"
+                has_i="true"
+            fi
+        done
+
+        local result="INCOMPLETE" rc=1
+        if [[ "$has_r" == "true" ]]; then
+            local vargs=(-no-CApath -no-CAstore -CAfile "$root_f")
+            [[ "$has_i" == "true" ]] && vargs+=(-untrusted "$inter_f")
+            if openssl verify "${vargs[@]}" "$cert_file" >/dev/null 2>&1; then
+                result="OK"
+                rc=0
+            else
+                result="FAILED"
+                rc=1
+            fi
         fi
-    done
 
-    local result="INCOMPLETE" rc=1
-    if [[ "$has_r" == "true" ]]; then
-        local vargs=(-no-CApath -no-CAstore -CAfile "$root_f")
-        [[ "$has_i" == "true" ]] && vargs+=(-untrusted "$inter_f")
-        if openssl verify "${vargs[@]}" "$cert_file" >/dev/null 2>&1; then
-            result="OK"
-            rc=0
-        else
-            result="FAILED"
-            rc=1
-        fi
-    fi
-
-    rm -rf "$work_dir"
-    VERIFY_WORK_DIR=""
-    echo "$result"
-    return "$rc"
+        echo "$result"
+        exit "$rc"
+    )
 }
 
 # --- Core PKI Operations ---
 
 create_root_ca() {
-    ensure_dirs
+    ensure_dirs || return 1
     invalidate_ca_cache
 
     local roots=() line
@@ -1956,7 +2108,7 @@ create_root_ca() {
 }
 
 create_intermediate_ca() {
-    ensure_dirs
+    ensure_dirs || return 1
     invalidate_ca_cache
 
     # Fail fast before prompting if no eligible Parent CA exists
@@ -2058,7 +2210,9 @@ create_intermediate_ca() {
 
     local pathlen=""
     read -r -p "Path length constraint (0 = leaf certs only, 'none' = unlimited) [${default_pl}]: " pathlen || return
+    pathlen=$(trim_ws "$pathlen")
     pathlen="${pathlen:-$default_pl}"
+    pathlen="${pathlen,,}"
     if [[ "$pathlen" != "none" && ! "$pathlen" =~ ^(0|[1-9][0-9]{0,5})$ ]]; then
         log_err "Invalid pathlen value '${pathlen}'. Use a non-negative integer (no leading zeros) or 'none'."
         return 1
@@ -2132,7 +2286,7 @@ create_intermediate_ca() {
 
 create_leaf_cert() {
     local mode="${1:-server}" # server, client, mtls
-    ensure_dirs
+    ensure_dirs || return 1
     reset_parsed_config
     invalidate_ca_cache
 
@@ -2342,7 +2496,7 @@ create_mtls_menu() {
 }
 
 create_csr_external() {
-    ensure_dirs
+    ensure_dirs || return 1
     reset_parsed_config
 
     echo "------------------------------------------------"
@@ -2439,7 +2593,7 @@ create_csr_external() {
 }
 
 import_signed_cert() {
-    ensure_dirs
+    ensure_dirs || return 1
 
     shopt -s nullglob
     local csr_files=(csr/*.csr)
@@ -2477,9 +2631,15 @@ import_signed_cert() {
     local src_crt=""
     read -r -p "Path to signed certificate file (.crt/.pem): " src_crt || return
     src_crt=$(trim_ws "$src_crt")
+    if [[ -z "$src_crt" ]]; then
+        echo "Operation cancelled."
+        return 0
+    fi
     src_crt=$(expand_user_path "$src_crt")
-    if [[ ! -f "$src_crt" && "$src_crt" != /* && -f "${CALLER_PWD}/${src_crt}" ]]; then
-        src_crt="${CALLER_PWD}/${src_crt}"
+    if [[ "$src_crt" != /* ]]; then
+        if [[ -f "${CALLER_PWD}/${src_crt}" ]]; then
+            src_crt="${CALLER_PWD}/${src_crt}"
+        fi
     fi
     if [[ ! -f "$src_crt" ]]; then
         log_err "File '${src_crt}' not found."
@@ -2771,13 +2931,24 @@ revoke_and_gencrl() {
         return 1
     fi
 
-    if [[ -f "certs/${ca_name}.crl" ]] && is_cert_revoked_in_crl "certs/${target_crt}" "certs/${ca_name}.crl"; then
-        log_info "'${target_crt}' is already revoked in 'certs/${ca_name}.crl'."
-        return 0
+    local already_revoked="false"
+    if [[ -f "certs/${ca_name}.crl" ]] \
+        && is_crl_valid_for_ca "certs/${ca_name}.crl" "certs/${issuer_ca}" \
+        && is_cert_revoked_in_crl "certs/${target_crt}" "certs/${ca_name}.crl"; then
+        if ! is_crl_expired "certs/${ca_name}.crl"; then
+            log_info "'${target_crt}' is already revoked in 'certs/${ca_name}.crl'."
+            return 0
+        fi
+        already_revoked="true"
+        log_warn "'${target_crt}' is already revoked, but CRL 'certs/${ca_name}.crl' has expired."
     fi
 
     local confirm=""
-    read -r -p "Revoke '${target_crt}' and update CRL 'certs/${ca_name}.crl'? [y/N]: " confirm || return
+    if [[ "$already_revoked" == "true" ]]; then
+        read -r -p "Refresh expired CRL 'certs/${ca_name}.crl'? [y/N]: " confirm || return
+    else
+        read -r -p "Revoke '${target_crt}' and update CRL 'certs/${ca_name}.crl'? [y/N]: " confirm || return
+    fi
     if [[ ! "$confirm" =~ ^[Yy] ]]; then
         echo "Operation cancelled."
         return
@@ -2820,11 +2991,19 @@ private_key = ${esc_ca_key}
 authorityKeyIdentifier = keyid:always
 EOF
 
-    echo "Revoking certificate '${target_crt}'..."
-    if ! openssl ca -batch -config "$ca_cnf" -revoke "certs/${target_crt}"; then
-        log_err "Failed to revoke certificate. CRL and database left untouched."
-        cleanup_staging
-        return 1
+    if [[ "$already_revoked" != "true" ]]; then
+        local target_serial
+        target_serial=$(openssl x509 -in "certs/${target_crt}" -noout -serial 2>/dev/null | cut -d= -f2)
+        if [[ -n "$target_serial" ]] && grep -qiE "^R[[:space:]].*[[:space:]]${target_serial}[[:space:]]" "${stg_db}/index.txt"; then
+            log_info "Certificate '${target_crt}' already recorded as revoked in CA DB; regenerating CRL..."
+        else
+            echo "Revoking certificate '${target_crt}'..."
+            if ! openssl ca -batch -config "$ca_cnf" -revoke "certs/${target_crt}"; then
+                log_err "Failed to revoke certificate. CRL and database left untouched."
+                cleanup_staging
+                return 1
+            fi
+        fi
     fi
 
     echo "Generating CRL (valid ${CRL_DAYS} days)..."
@@ -2863,7 +3042,7 @@ show_menu() {
     echo "  11) Update Suite (git pull --ff-only)"
     echo "   q) Exit"
     echo "================================================"
-    IFS= read -r -p "Select an option [1-11, q]: " opt
+    read -r -p "Select an option [1-11, q]: " opt
 }
 
 # --- Main Logic ---
@@ -2924,13 +3103,14 @@ else
                 host_in=""
                 port_in=""
                 read -r -p "Host or host:port [localhost]: " host_in || continue
-                host_in=$(trim_ws "${host_in:-localhost}")
-                if [[ "$host_in" =~ ^\[([0-9a-fA-F:]+)\]:([0-9]+)$ ]] || ( [[ "$host_in" == *:* ]] && ! is_ipv6 "$host_in" ); then
-                    check_cert "$host_in"
+                host_in=$(trim_ws "$host_in")
+                host_in="${host_in:-localhost}"
+                if [[ "$host_in" =~ ^\[([^\]]+)\]:([0-9]+)$ ]] || ( [[ "$host_in" == *:* ]] && ! is_ipv6 "$host_in" ); then
+                    check_cert "$host_in" "" "true"
                 else
                     read -r -p "Port to check: " port_in || continue
                     port_in=$(trim_ws "$port_in")
-                    check_cert "$port_in" "$host_in"
+                    check_cert "$port_in" "$host_in" "true"
                 fi
                 ;;
             10) configure_pki_dir "false" ;;
