@@ -22,7 +22,7 @@
     *   Strict cryptographic chain resolution (`openssl verify`) and full-chain validation.
     *   Exports web fullchains (`certs/<name>-fullchain.crt`, leaf + intermediates only per RFC 8446).
     *   Exports PKCS#12 keystores (`keystores/<name>.p12`, directory mode `0700`, file mode `0600`) with the full CA chain embedded.
-*   **Inventory & Verification**: Lists all CAs and leaf certificates with type, expiration status (`VALID` / `EXPIRING` / `EXPIRED`), and chain verification result.
+*   **Inventory & Verification**: Lists all CAs and leaf certificates with type, expiration/revocation status (`VALID` / `EXPIRING` / `EXPIRED` / `REVOKED`), and chain verification result (including CRL checks).
 *   **Revocation & CRL**: Revoke leaf or intermediate certificates and generate/update `certs/<CA>.crl`.
 *   **Live Endpoint Expiry Check**: Inspect live TLS endpoints (`host:port`, IPv4, or `[IPv6]:port`) with timeout and conditional SNI.
 *   **Secure, Configurable Defaults**:
@@ -64,7 +64,7 @@
 
 ```text
 ------------------------------------------------
-      PKI AUTOMATION TOOL - OPENSSL
+          PKI SWISSKNIFE - OPENSSL
 ------------------------------------------------
  1) Create / Renew Root CA
  2) Create / Renew Intermediate CA
