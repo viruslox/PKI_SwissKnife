@@ -8,15 +8,39 @@
 
 set -uo pipefail
 
-# --- Logging Helpers ---
+# --- Standardized SwissKnife Logging & Formatting Helpers ---
 
-log_info() { echo "[INFO]: $*"; }
-log_warn() { echo "[WARN]: $*" >&2; }
-log_err()  { echo "[ERR]: $*" >&2; }
+log_info() { printf '[INFO]: %s\n' "$*"; }
+log_ok()   { printf '[OK]: %s\n' "$*"; }
+log_warn() { printf '[WARN]: %s\n' "$*" >&2; }
+log_err()  { printf '[ERR]: %s\n' "$*" >&2; }
+
+print_header() {
+    echo ""
+    echo "================================================"
+    echo "  $*"
+    echo "================================================"
+}
+
+print_section() {
+    echo "--- $* ---"
+}
 
 # --- Configuration & Environment Validation ---
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_resolve_script_dir() {
+    local src="$1" resolved=""
+    if command -v readlink >/dev/null 2>&1; then
+        resolved="$(readlink -f "$src" 2>/dev/null || true)"
+    fi
+    if [[ -n "$resolved" ]]; then
+        dirname -- "$resolved"
+    else
+        (cd -P -- "$(dirname -- "$src")" && pwd)
+    fi
+}
+
+SCRIPT_DIR="$(_resolve_script_dir "${BASH_SOURCE[0]}")"
 
 KEY_TYPE="${KEY_TYPE:-ec}"
 EC_CURVE="${EC_CURVE:-secp384r1}"
@@ -30,6 +54,7 @@ DEFAULT_O="${DEFAULT_O:-MyOrganization}"
 
 # Global state populated by helper functions
 STAGING_DIR=""
+VERIFY_WORK_DIR=""
 CONF_C=""
 CONF_O=""
 SAN_BLOCK=""
@@ -44,7 +69,7 @@ CA_CACHE_SUBJS=()
 
 validate_positive_int() {
     local val="$1" name="$2" min="${3:-1}"
-    if [[ ! "$val" =~ ^[0-9]+$ ]] || (( 10#$val < min )); then
+    if [[ ! "$val" =~ ^(0|[1-9][0-9]{0,8})$ ]] || (( 10#$val < min )); then
         log_err "Invalid ${name}='${val}'. Must be an integer >= ${min}."
         exit 1
     fi
@@ -60,13 +85,17 @@ check_dependencies() {
 init_config() {
     check_dependencies
 
-    case "$KEY_TYPE" in
-        ec|EC)
+    case "${KEY_TYPE,,}" in
+        ec)
             KEY_TYPE="ec"
+            if ! openssl ecparam -name "$EC_CURVE" -noout >/dev/null 2>&1; then
+                log_err "Unsupported EC_CURVE '${EC_CURVE}'."
+                exit 1
+            fi
             KEY_PARAM=(-algorithm EC -pkeyopt "ec_paramgen_curve:${EC_CURVE}")
             DIGEST="${DIGEST:--sha384}"
             ;;
-        rsa|RSA)
+        rsa)
             KEY_TYPE="rsa"
             validate_positive_int "$RSA_BITS" "RSA_BITS" 2048
             KEY_PARAM=(-algorithm RSA -pkeyopt "rsa_keygen_bits:${RSA_BITS}")
@@ -78,10 +107,25 @@ init_config() {
             ;;
     esac
 
-    # Normalize DIGEST so both 'sha512' and '-sha512' work identically
-    DIGEST="-${DIGEST#-}"
-    if [[ ! "$DIGEST" =~ ^-[a-zA-Z0-9-]+$ ]] || ! openssl dgst "$DIGEST" </dev/null >/dev/null 2>&1; then
-        log_err "Unsupported DIGEST '${DIGEST#-}'."
+    # Normalize DIGEST so both 'sha512' and '-sha512' work identically, and reject non-digest flags (e.g. 'hex', 'list')
+    local digest_name="${DIGEST#-}"
+    digest_name="${digest_name,,}"
+    case "$digest_name" in
+        sha224|sha256|sha384|sha512|sha3-224|sha3-256|sha3-384|sha3-512|sha512-256|sm3)
+            DIGEST="-${digest_name}"
+            ;;
+        *)
+            log_err "Unsupported DIGEST '${DIGEST#-}' (allowed: sha256, sha384, sha512, sha3-256, sha3-384, sha3-512, sha512-256, sha224, sm3)."
+            exit 1
+            ;;
+    esac
+    if ! openssl dgst "$DIGEST" </dev/null >/dev/null 2>&1; then
+        log_err "Digest '${DIGEST#-}' is not supported by this OpenSSL build."
+        exit 1
+    fi
+
+    if ! is_valid_country "$DEFAULT_C"; then
+        log_err "Invalid DEFAULT_C='${DEFAULT_C}'. Must be a 2-letter ISO country code."
         exit 1
     fi
 
@@ -98,6 +142,10 @@ cleanup_staging() {
         rm -rf "$STAGING_DIR"
     fi
     STAGING_DIR=""
+    if [[ -n "${VERIFY_WORK_DIR:-}" && -d "$VERIFY_WORK_DIR" ]]; then
+        rm -rf "$VERIFY_WORK_DIR"
+    fi
+    VERIFY_WORK_DIR=""
 }
 
 begin_staging() {
@@ -109,7 +157,9 @@ begin_staging() {
     chmod 700 "$STAGING_DIR"
 }
 
-trap cleanup_staging EXIT INT TERM
+trap cleanup_staging EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # --- String, IP & Name Validation Helpers ---
 
@@ -166,7 +216,7 @@ is_ipv6() {
         read -ra lg <<< "$left"
         for group in "${lg[@]}"; do
             [[ "$group" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
-            ((count++))
+            count=$((count + 1))
         done
     fi
     if [[ -n "$right" ]]; then
@@ -174,7 +224,7 @@ is_ipv6() {
         read -ra rg <<< "$right"
         for group in "${rg[@]}"; do
             [[ "$group" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
-            ((count++))
+            count=$((count + 1))
         done
     fi
 
@@ -227,14 +277,14 @@ is_ip() {
 
 is_valid_port() {
     local port="$1"
-    [[ "$port" =~ ^[0-9]+$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 ))
+    [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 ))
 }
 
 is_valid_country() {
     [[ "$1" =~ ^[A-Za-z]{2}$ ]]
 }
 
-# Validate a DNS SAN (optional single leading '*.', valid hostname characters, not numeric-only dotted IP)
+# Validate a DNS SAN (optional single leading '*.', valid hostname characters, per-label hyphen checks, not numeric-only)
 is_valid_dns_san() {
     local d="$1"
     [[ -n "$d" ]] || return 1
@@ -253,6 +303,13 @@ is_valid_dns_san() {
     if [[ "$host" =~ ^[0-9.]+$ ]]; then
         return 1
     fi
+    # Reject labels starting or ending with '-'
+    local IFS='.'
+    local labels=() lbl
+    read -ra labels <<< "$host"
+    for lbl in "${labels[@]}"; do
+        [[ -n "$lbl" && "$lbl" != -* && "$lbl" != *- ]] || return 1
+    done
     return 0
 }
 
@@ -280,6 +337,10 @@ validate_name() {
         log_err "Name cannot contain '/', '\\', or '..'."
         return 1
     fi
+    if [[ "$name" == *-fullchain ]]; then
+        log_err "Name cannot end with '-fullchain' (reserved suffix for exported fullchain bundles)."
+        return 1
+    fi
     if [[ "$name" == *"*"* ]]; then
         log_err "Do not include '*' in the base name. Enter the base domain (e.g. app.lan) and enable wildcard SAN when prompted."
         return 1
@@ -297,6 +358,10 @@ validate_name() {
     if [[ "$allow_spaces" == "false" ]]; then
         if [[ "$name" =~ [[:space:]] ]]; then
             log_err "Hostnames/domains cannot contain spaces."
+            return 1
+        fi
+        if [[ "$name" == *- ]]; then
+            log_err "Hostnames/domains cannot end with '-'."
             return 1
         fi
         if [[ "$name" =~ ^[0-9.]+$ ]]; then
@@ -366,7 +431,7 @@ parse_openssl_date_epoch() {
     local epoch=""
 
     # GNU date (Linux)
-    if epoch=$(date -d "$date_str" +%s 2>/dev/null); then
+    if epoch=$(LC_ALL=C date -d "$date_str" +%s 2>/dev/null); then
         echo "$epoch"
         return 0
     fi
@@ -374,6 +439,10 @@ parse_openssl_date_epoch() {
     # BSD date (macOS) - OpenSSL format: "Dec  3 22:34:49 2026 GMT"
     local normalized
     normalized=$(sed -E 's/[[:space:]]+/ /g' <<< "$(trim_ws "$date_str")")
+    if epoch=$(LC_ALL=C date -j -u -f "%b %d %T %Y GMT" "$normalized" +%s 2>/dev/null); then
+        echo "$epoch"
+        return 0
+    fi
     if epoch=$(LC_ALL=C date -j -u -f "%b %e %T %Y %Z" "$normalized" +%s 2>/dev/null); then
         echo "$epoch"
         return 0
@@ -385,13 +454,26 @@ parse_openssl_date_epoch() {
 backup_existing_files() {
     local ts
     ts=$(date +%Y%m%d_%H%M%S)
-    local f
+    local f bak
     for f in "$@"; do
         if [[ -f "$f" ]]; then
-            cp -p "$f" "${f}.bak.${ts}"
-            echo "Backed up: $f -> ${f}.bak.${ts}"
+            bak="${f}.bak.${ts}"
+            [[ -e "$bak" ]] && bak="${f}.bak.${ts}.$$"
+            if [[ "$f" == private/* ]]; then
+                if ! ( umask 077 && cp -p "$f" "$bak" ); then
+                    log_err "Failed to back up '${f}'."
+                    return 1
+                fi
+            else
+                if ! cp -p "$f" "$bak"; then
+                    log_err "Failed to back up '${f}'."
+                    return 1
+                fi
+            fi
+            echo "Backed up: $f -> $bak"
         fi
     done
+    return 0
 }
 
 # --- Certificate Inspection Helpers ---
@@ -410,6 +492,7 @@ is_ca_cert() {
 
 is_cert_expired() {
     local cert_file="$1"
+    [[ -f "$cert_file" ]] || return 1
     ! openssl x509 -in "$cert_file" -noout -checkend 0 >/dev/null 2>&1
 }
 
@@ -513,32 +596,34 @@ is_cert_revoked_in_crl() {
     local serial
     serial=$(openssl x509 -in "$cert_file" -noout -serial 2>/dev/null | cut -d= -f2)
     [[ -n "$serial" ]] || return 1
-    openssl crl -in "$crl_file" -noout -text 2>/dev/null | grep -q "Serial Number: ${serial}$"
+    openssl crl -in "$crl_file" -noout -text 2>/dev/null | grep -qiE "Serial Number:[[:space:]]*${serial}[[:space:]]*$"
 }
 
 # --- CLI Utility Functions ---
 
 show_help() {
-    echo "Usage: $0 [option]"
-    echo ""
-    echo "Options:"
-    echo "  update                 Update the toolset from Git (git pull --ff-only)"
-    echo "  https <port> [host]    Check TLS certificate expiry on <host>:<port> (default host: localhost)"
-    echo "  help, -h, --help       Show this help message"
-    echo ""
-    echo "Environment overrides:"
-    echo "  KEY_TYPE               Key algorithm: 'ec' or 'rsa' (current: $KEY_TYPE)"
-    echo "  EC_CURVE               ECDSA curve when KEY_TYPE=ec (current: $EC_CURVE)"
-    echo "  RSA_BITS               RSA key size when KEY_TYPE=rsa (current: $RSA_BITS)"
-    echo "  DIGEST                 Signature digest, e.g. sha384 or -sha384 (current: ${DIGEST#-})"
-    echo "  DEFAULT_C              Default Country (current: $DEFAULT_C)"
-    echo "  DEFAULT_O              Default Organization (current: $DEFAULT_O)"
-    echo "  ROOT_DAYS              Root CA validity in days (current: $ROOT_DAYS)"
-    echo "  INTER_DAYS             Intermediate CA validity in days (current: $INTER_DAYS)"
-    echo "  LEAF_DAYS              Leaf certificate validity in days (current: $LEAF_DAYS)"
-    echo "  CRL_DAYS               CRL validity in days (current: $CRL_DAYS)"
-    echo ""
-    echo "Run without arguments for Interactive Mode."
+    cat <<EOF
+Usage: $(basename "$0") [command]
+
+Commands:
+  (none)                 Launch the interactive main menu
+  update                 Update PKI SwissKnife via git pull (--ff-only)
+  https <port> [host]    Check TLS certificate expiry on <host>:<port> (default host: localhost)
+                         Also accepts <host>:<port> or [<ipv6>]:<port> as a single argument
+  help, -h, --help       Show this help message
+
+Environment overrides:
+  KEY_TYPE               Key algorithm: 'ec' or 'rsa' (current: $KEY_TYPE)
+  EC_CURVE               ECDSA curve when KEY_TYPE=ec (current: $EC_CURVE)
+  RSA_BITS               RSA key size when KEY_TYPE=rsa (current: $RSA_BITS)
+  DIGEST                 Signature digest, e.g. sha384 or -sha384 (current: ${DIGEST#-})
+  DEFAULT_C              Default Country (current: $DEFAULT_C)
+  DEFAULT_O              Default Organization (current: $DEFAULT_O)
+  ROOT_DAYS              Root CA validity in days (current: $ROOT_DAYS)
+  INTER_DAYS             Intermediate CA validity in days (current: $INTER_DAYS)
+  LEAF_DAYS              Leaf certificate validity in days (current: $LEAF_DAYS)
+  CRL_DAYS               CRL validity in days (current: $CRL_DAYS)
+EOF
 }
 
 check_cert() {
@@ -554,9 +639,18 @@ check_cert() {
         port="${port##*:}"
     fi
 
+    host=$(trim_ws "$host")
+    port=$(trim_ws "$port")
+
+    if [[ -z "$host" ]]; then
+        log_err "A non-empty host is required."
+        echo "Usage: $(basename "$0") https <port> [host]" >&2
+        return 1
+    fi
+
     if [[ -z "$port" ]] || ! is_valid_port "$port"; then
         log_err "A valid port number (1-65535) is required."
-        echo "Usage: $0 https <port> [host]" >&2
+        echo "Usage: $(basename "$0") https <port> [host]" >&2
         return 1
     fi
 
@@ -565,7 +659,7 @@ check_cert() {
         connect_target="[${host}]:${port}"
     fi
 
-    echo "Checking certificate on ${connect_target}..."
+    log_info "Checking certificate on ${connect_target}..."
 
     local sni_args=()
     if ! is_ip "$host"; then
@@ -585,7 +679,8 @@ check_cert() {
         return 1
     fi
 
-    local exp_date
+    local start_date start_epoch exp_date exp_epoch now_epoch
+    start_date=$(printf '%s\n' "$cert_pem" | openssl x509 -noout -startdate 2>/dev/null | cut -d= -f2)
     exp_date=$(printf '%s\n' "$cert_pem" | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
 
     if [[ -z "$exp_date" ]]; then
@@ -593,15 +688,21 @@ check_cert() {
         return 1
     fi
 
-    local exp_epoch now_epoch
+    now_epoch=$(date +%s)
+    if [[ -n "$start_date" ]] && start_epoch=$(parse_openssl_date_epoch "$start_date"); then
+        if (( start_epoch > now_epoch )); then
+            log_err "The certificate is NOT YET VALID (notBefore: ${start_date})."
+            return 1
+        fi
+    fi
+
     if exp_epoch=$(parse_openssl_date_epoch "$exp_date"); then
-        now_epoch=$(date +%s)
         local diff_s=$(( exp_epoch - now_epoch ))
 
         if (( diff_s > 0 )); then
             local days_left=$(( diff_s / 86400 ))
             local hours_left=$(( (diff_s % 86400) / 3600 ))
-            echo "Certificate is within its validity period (expires: ${exp_date}; chain/hostname not verified)."
+            log_ok "Certificate is within its validity period (expires: ${exp_date}; chain/hostname not verified)."
             if (( days_left == 0 )); then
                 log_warn "The certificate expires in less than 1 day (${hours_left}h remaining)."
             elif (( days_left < 30 )); then
@@ -618,10 +719,10 @@ check_cert() {
             log_err "The certificate is expired (expired: ${exp_date})."
             return 1
         elif ! printf '%s\n' "$cert_pem" | openssl x509 -noout -checkend $((30 * 86400)) >/dev/null 2>&1; then
-            echo "Certificate is within its validity period (expires: ${exp_date}; chain/hostname not verified)."
+            log_ok "Certificate is within its validity period (expires: ${exp_date}; chain/hostname not verified)."
             log_warn "The certificate expires in less than 30 days."
         else
-            echo "Certificate is within its validity period (expires: ${exp_date}; chain/hostname not verified)."
+            log_ok "Certificate is within its validity period (expires: ${exp_date}; chain/hostname not verified)."
         fi
     fi
 }
@@ -629,28 +730,29 @@ check_cert() {
 update_repo() {
     local from_menu="${1:-false}"
 
+    log_info "Updating PKI SwissKnife..."
     if ! command -v git >/dev/null 2>&1; then
-        log_err "'git' is required to update the toolset."
+        log_err "'git' is not installed. Please install git."
         return 1
     fi
 
     if ! git -C "$SCRIPT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-        log_err "${SCRIPT_DIR} is not a Git repository."
+        log_err "'${SCRIPT_DIR}' is not a git repository. Cannot auto-update."
         return 1
     fi
 
     local head_before head_after
     head_before=$(git -C "$SCRIPT_DIR" rev-parse HEAD 2>/dev/null || echo "")
 
-    echo "Updating repository in ${SCRIPT_DIR}..."
     if git -C "$SCRIPT_DIR" pull --ff-only; then
         head_after=$(git -C "$SCRIPT_DIR" rev-parse HEAD 2>/dev/null || echo "")
+        log_ok "Update completed successfully."
         if [[ "$from_menu" == "true" && -n "$head_before" && "$head_before" != "$head_after" ]]; then
             log_info "Update applied (${head_before:0:7} -> ${head_after:0:7}). Exiting so the updated script can be reloaded cleanly."
             exit 0
         fi
     else
-        log_err "Failed to update repository."
+        log_err "Update failed (check connectivity, local modifications, or git configuration)."
         return 1
     fi
 }
@@ -658,8 +760,10 @@ update_repo() {
 # --- PKI Directory, Metadata & Prompt Helpers ---
 
 ensure_dirs() {
-    mkdir -p certs private csr config keystores
-    chmod 700 private keystores
+    if ! mkdir -p certs csr config || ! ( umask 077 && mkdir -p private keystores ) || ! chmod 700 private keystores; then
+        log_err "Failed to create required PKI directories with secure permissions."
+        return 1
+    fi
 }
 
 reset_parsed_config() {
@@ -719,7 +823,7 @@ parse_cert_metadata() {
     [[ -f "$cert_file" ]] || return 1
 
     local subj_lines line key val
-    subj_lines=$(openssl x509 -in "$cert_file" -noout -subject -nameopt multiline 2>/dev/null) || return 1
+    subj_lines=$(openssl x509 -in "$cert_file" -noout -subject -nameopt multiline,utf8 2>/dev/null) || return 1
     while IFS= read -r line; do
         line=$(trim_ws "$line")
         [[ "$line" == *"="* ]] || continue
@@ -733,7 +837,7 @@ parse_cert_metadata() {
     done <<< "$subj_lines"
 
     local san_out entry
-    san_out=$(openssl x509 -in "$cert_file" -noout -ext subjectAltName 2>/dev/null | tail -n +2 || true)
+    san_out=$(openssl x509 -in "$cert_file" -noout -ext subjectAltName 2>/dev/null | tail -n +2 | tr '\n' ',' || true)
     if [[ -n "$san_out" ]]; then
         local IFS=','
         local parts=()
@@ -781,16 +885,28 @@ ask_subject_details() {
                 log_err "Country must be a 2-letter ISO code (e.g. IT, US, DE)."
             fi
         done
-        read -r -p "Organization (O) [${def_o}]: " user_o || return 1
-        user_o=$(trim_ws "${user_o:-$def_o}")
-        CONF_O="${user_o:-$def_o}"
+        while true; do
+            read -r -p "Organization (O) [${def_o}]: " user_o || return 1
+            user_o=$(trim_ws "${user_o:-$def_o}")
+            if [[ -n "$user_o" && "$user_o" != *$'\n'* && "$user_o" != *$'\r'* ]]; then
+                CONF_O="$user_o"
+                break
+            fi
+            log_err "Organization cannot be empty."
+        done
     else
         if ! is_valid_country "$def_c"; then
             log_err "Default Country '${def_c}' is not a valid 2-letter ISO code."
             return 1
         fi
+        local trimmed_o
+        trimmed_o=$(trim_ws "$def_o")
+        if [[ -z "$trimmed_o" ]]; then
+            log_err "Default Organization (DEFAULT_O) cannot be empty."
+            return 1
+        fi
         CONF_C=$(printf '%s' "$def_c" | tr '[:lower:]' '[:upper:]')
-        CONF_O="$def_o"
+        CONF_O="$trimmed_o"
     fi
 }
 
@@ -914,20 +1030,34 @@ collect_sans() {
         fi
     fi
 
-    # Add preloaded extra SANs (avoiding duplicates, declined wildcard, and expanded IPv6 duplicates)
+    # Add preloaded extra SANs (avoiding duplicates, declined wildcard, reused old IP CN, and expanded IPv6 duplicates)
+    local is_client_mode="false"
+    [[ "$mode" == "client" || "$mode" == "csr_client" ]] && is_client_mode="true"
+
     for d in "${PARSE_DNS_LIST[@]+${PARSE_DNS_LIST[@]}}"; do
-        if [[ -n "$d" && "$d" != "$cn" && "$d" != "*.$cn" && "$d" != "$PARSE_CN" && "$d" != "*.$PARSE_CN" ]]; then
-            if ! array_contains "$d" "${dns_list[@]+${dns_list[@]}}"; then
-                dns_list+=("$d")
+        [[ -n "$d" ]] || continue
+        if [[ "$is_client_mode" == "false" ]]; then
+            if [[ "$d" == "$cn" || "$d" == "*.$cn" || "$d" == "$PARSE_CN" || "$d" == "*.$PARSE_CN" ]]; then
+                continue
             fi
+        elif [[ -n "$PARSE_CN" && "$cn" != "$PARSE_CN" && ( "$d" == "$PARSE_CN" || "$d" == "*.$PARSE_CN" ) ]]; then
+            continue
+        fi
+        if ! array_contains "$d" "${dns_list[@]+${dns_list[@]}}"; then
+            dns_list+=("$d")
         fi
     done
 
     for ip in "${PARSE_IP_LIST[@]+${PARSE_IP_LIST[@]}}"; do
-        if [[ -n "$ip" ]]; then
-            if ! ip_array_contains "$ip" "${ip_list[@]+${ip_list[@]}}"; then
-                ip_list+=("$ip")
+        [[ -n "$ip" ]] || continue
+        # When reusing config from an IP cert for a different CN, don't carry over the old cert's primary IP CN
+        if [[ -n "$PARSE_CN" && "$cn" != "$PARSE_CN" ]] && is_ip "$PARSE_CN"; then
+            if [[ "$ip" == "$PARSE_CN" ]] || ( is_ipv6 "$ip" && is_ipv6 "$PARSE_CN" && [[ "$(normalize_ipv6 "$ip")" == "$(normalize_ipv6 "$PARSE_CN")" ]] ); then
+                continue
             fi
+        fi
+        if ! ip_array_contains "$ip" "${ip_list[@]+${ip_list[@]}}"; then
+            ip_list+=("$ip")
         fi
     done
 
@@ -945,14 +1075,14 @@ collect_sans() {
             echo "  IP:  (none)"
         fi
 
-        read -r -p "SANs: (a)dd, (r)emove, or (d)one? [a/r/D]: " san_action || break
+        read -r -p "SANs: (a)dd, (r)emove, or (d)one? [a/r/D]: " san_action || return 1
         san_action="${san_action:-d}"
         case "$san_action" in
             [Aa]|[Yy])
                 echo "Type: 1) DNS  2) IP"
-                read -r -p "Select type [1/2]: " stype || break
+                read -r -p "Select type [1/2]: " stype || return 1
                 if [[ "$stype" == "1" ]]; then
-                    read -r -p "Enter DNS name: " val || break
+                    read -r -p "Enter DNS name: " val || return 1
                     val=$(trim_ws "$val")
                     if [[ -n "$val" ]]; then
                         if is_ip "$val"; then
@@ -969,7 +1099,7 @@ collect_sans() {
                         fi
                     fi
                 elif [[ "$stype" == "2" ]]; then
-                    read -r -p "Enter IP address: " val || break
+                    read -r -p "Enter IP address: " val || return 1
                     val=$(trim_ws "$val")
                     if [[ -n "$val" ]]; then
                         if ! is_ip "$val"; then
@@ -985,7 +1115,7 @@ collect_sans() {
                 fi
                 ;;
             [Rr])
-                read -r -p "Enter exact DNS or IP SAN to remove: " val || break
+                read -r -p "Enter exact DNS or IP SAN to remove: " val || return 1
                 val=$(trim_ws "$val")
                 local new_dns=() new_ip=() removed="false"
                 for d in "${dns_list[@]+${dns_list[@]}}"; do
@@ -1011,6 +1141,9 @@ collect_sans() {
                 fi
                 ;;
             [Dd]|[Nn])
+                if [[ "$is_client_mode" == "false" ]] && (( ${#dns_list[@]} == 0 && ${#ip_list[@]} == 0 )); then
+                    log_warn "No SANs configured for a server/mTLS certificate; modern TLS clients require at least one SAN."
+                fi
                 break
                 ;;
             *)
@@ -1176,16 +1309,35 @@ commit_staged_artifacts() {
         [[ "$keep_key" == "false" ]] && to_backup+=("private/${base}.key")
         [[ -n "$stg_csr" ]] && to_backup+=("csr/${base}.csr")
         [[ -n "$stg_cnf" ]] && to_backup+=("config/${base}.cnf")
-        backup_existing_files "${to_backup[@]+${to_backup[@]}}"
+        if ! backup_existing_files "${to_backup[@]+${to_backup[@]}}"; then
+            log_err "Backup failed. Aborting commit; existing files left untouched."
+            cleanup_staging
+            return 1
+        fi
     fi
 
-    [[ -n "$stg_cnf" ]] && mv "$stg_cnf" "config/${base}.cnf"
-    if [[ "$keep_key" == "false" && -n "$stg_key" ]]; then
-        mv "$stg_key" "private/${base}.key"
+    if [[ -n "$stg_cnf" ]] && ! mv -f "$stg_cnf" "config/${base}.cnf"; then
+        log_err "Failed to commit config/${base}.cnf."
+        cleanup_staging
+        return 1
     fi
-    [[ -n "$stg_csr" ]] && mv "$stg_csr" "csr/${base}.csr"
-    [[ -n "$stg_crt" ]] && mv "$stg_crt" "certs/${base}.crt"
+    if [[ "$keep_key" == "false" && -n "$stg_key" ]] && ! mv -f "$stg_key" "private/${base}.key"; then
+        log_err "Failed to commit private/${base}.key."
+        cleanup_staging
+        return 1
+    fi
+    if [[ -n "$stg_csr" ]] && ! mv -f "$stg_csr" "csr/${base}.csr"; then
+        log_err "Failed to commit csr/${base}.csr."
+        cleanup_staging
+        return 1
+    fi
+    if [[ -n "$stg_crt" ]] && ! mv -f "$stg_crt" "certs/${base}.crt"; then
+        log_err "Failed to commit certs/${base}.crt."
+        cleanup_staging
+        return 1
+    fi
     cleanup_staging
+    return 0
 }
 
 # --- CA Cache, Discovery, Selection & Chain Verification ---
@@ -1302,7 +1454,7 @@ resolve_ca_chain() {
         echo "$found_ca"
         visited+=("$found_ca")
         current_cert="certs/${found_ca}"
-        ((depth++))
+        depth=$((depth + 1))
     done
 }
 
@@ -1311,6 +1463,8 @@ list_eligible_cas() {
     local type="$1"
     local filter="${2:-any}"    # any, signing_leaf, signing_inter
     local exclude_crt="${3:-}"  # e.g. InterA.crt when updating InterA
+
+    load_ca_cache
 
     local line ca_name
     while IFS= read -r line; do
@@ -1341,7 +1495,7 @@ list_eligible_cas() {
 has_eligible_ca() {
     local filter="$1"
     local found
-    found=$(list_eligible_cas all "$filter" | head -n 1)
+    found=$(list_eligible_cas all "$filter" | head -n 1 || true)
     if [[ -z "$found" ]]; then
         if [[ "$filter" == "signing_inter" ]]; then
             log_err "No eligible Parent CAs found (must have a private key, be unexpired, and not have pathlen:0)."
@@ -1427,7 +1581,7 @@ warn_if_outlives_parent() {
     fi
 }
 
-# Verify a certificate against a resolved CA chain array.
+# Verify a certificate against a resolved CA chain array (including CRL checks along the full chain).
 # Echoes one of: OK, FAILED, INCOMPLETE, UNTRUSTED, REVOKED
 verify_cert_chain() {
     local cert_file="$1"
@@ -1439,16 +1593,26 @@ verify_cert_chain() {
         return 1
     fi
 
-    # Check immediate issuer's CRL if present
-    local immediate_ca="${chain[0]}"
-    local crl_file="certs/${immediate_ca%.crt}.crl"
-    if [[ -f "$crl_file" ]] && is_cert_revoked_in_crl "$cert_file" "$crl_file"; then
-        echo "REVOKED"
-        return 1
-    fi
+    # Check CRL revocation along every verified link in the chain (leaf -> inter -> ... -> root)
+    local idx check_target issuer_ca crl_file
+    check_target="$cert_file"
+    for (( idx = 0; idx < ${#chain[@]}; idx++ )); do
+        issuer_ca="${chain[$idx]}"
+        crl_file="certs/${issuer_ca%.crt}.crl"
+        if [[ -f "$crl_file" ]]; then
+            if openssl verify -no-CApath -no-CAstore -no_check_time -partial_chain -trusted "certs/${issuer_ca}" "$check_target" >/dev/null 2>&1; then
+                if is_cert_revoked_in_crl "$check_target" "$crl_file"; then
+                    echo "REVOKED"
+                    return 1
+                fi
+            fi
+        fi
+        check_target="certs/${issuer_ca}"
+    done
 
     local work_dir
     work_dir=$(mktemp -d) || return 1
+    VERIFY_WORK_DIR="$work_dir"
     local root_f="${work_dir}/root.pem" inter_f="${work_dir}/inter.pem"
     : > "$root_f"
     : > "$inter_f"
@@ -1468,7 +1632,7 @@ verify_cert_chain() {
 
     local result="INCOMPLETE" rc=1
     if [[ "$has_r" == "true" ]]; then
-        local vargs=(-CAfile "$root_f")
+        local vargs=(-no-CApath -no-CAstore -CAfile "$root_f")
         [[ "$has_i" == "true" ]] && vargs+=(-untrusted "$inter_f")
         if openssl verify "${vargs[@]}" "$cert_file" >/dev/null 2>&1; then
             result="OK"
@@ -1480,6 +1644,7 @@ verify_cert_chain() {
     fi
 
     rm -rf "$work_dir"
+    VERIFY_WORK_DIR=""
     echo "$result"
     return "$rc"
 }
@@ -1555,21 +1720,21 @@ create_root_ca() {
     fi
 
     ask_subject_details "$def_c" "$def_o" || return
+    if [[ "$keep_key" == "true" && "$is_update" == "true" ]] && [[ "$CONF_C" != "$def_c" || "$CONF_O" != "$def_o" ]]; then
+        log_warn "Changing Subject (C/O) while renewing a Root CA will break Issuer DN matching for previously signed certificates."
+    fi
 
     local enc=""
     if [[ "$keep_key" == "false" ]]; then
         enc=$(get_enc_opt "y") || return
     fi
 
-    local eff_key_type="$KEY_TYPE"
-    [[ "$keep_key" == "true" ]] && eff_key_type=$(detect_existing_key_type "certs/${base}.crt" "private/${base}.key")
-
     begin_staging || return 1
     local stg_cnf="${STAGING_DIR}/${base}.cnf"
     local stg_key="${STAGING_DIR}/${base}.key"
     local stg_crt="${STAGING_DIR}/${base}.crt"
 
-    generate_cnf root "$cn" "" "$CONF_C" "$CONF_O" "$stg_cnf" "$eff_key_type"
+    generate_cnf root "$cn" "" "$CONF_C" "$CONF_O" "$stg_cnf"
     prepare_key_for_req "$keep_key" "$base" "$stg_key" "$enc" "Root CA" || return 1
 
     echo "Generating self-signed Root CA certificate (${ROOT_DAYS} days, ${DIGEST#-})..."
@@ -1584,9 +1749,9 @@ create_root_ca() {
         return 1
     fi
 
-    commit_staged_artifacts "$is_update" "$keep_key" "$base" "$stg_cnf" "$stg_key" "" "$stg_crt"
+    commit_staged_artifacts "$is_update" "$keep_key" "$base" "$stg_cnf" "$stg_key" "" "$stg_crt" || return 1
     invalidate_ca_cache
-    echo "Root CA ready: certs/${base}.crt"
+    log_ok "Root CA ready: certs/${base}.crt"
 }
 
 create_intermediate_ca() {
@@ -1653,6 +1818,7 @@ create_intermediate_ca() {
     echo "------------------------------------------------"
     local parent_crt="" exclude_self=""
     [[ "$is_update" == "true" ]] && exclude_self="${base}.crt"
+    load_ca_cache
 
     if [[ "$is_update" == "true" && -f "certs/${base}.crt" ]]; then
         local prev_parent=""
@@ -1682,8 +1848,8 @@ create_intermediate_ca() {
         default_pl=$(get_ca_pathlen "certs/${base}.crt")
     fi
     if [[ "$parent_pathlen" != "none" ]]; then
-        max_pl=$(( parent_pathlen - 1 ))
-        if [[ "$default_pl" == "none" ]] || (( default_pl > max_pl )); then
+        max_pl=$(( 10#$parent_pathlen - 1 ))
+        if [[ "$default_pl" == "none" ]] || (( 10#$default_pl > 10#$max_pl )); then
             default_pl="$max_pl"
         fi
         echo "Parent CA '${parent_crt}' has pathlen:${parent_pathlen} -> child pathlen must be <= ${max_pl}."
@@ -1692,12 +1858,12 @@ create_intermediate_ca() {
     local pathlen=""
     read -r -p "Path length constraint (0 = leaf certs only, 'none' = unlimited) [${default_pl}]: " pathlen || return
     pathlen="${pathlen:-$default_pl}"
-    if [[ "$pathlen" != "none" && ! "$pathlen" =~ ^[0-9]+$ ]]; then
-        log_err "Invalid pathlen value '${pathlen}'. Use a non-negative integer or 'none'."
+    if [[ "$pathlen" != "none" && ! "$pathlen" =~ ^(0|[1-9][0-9]{0,5})$ ]]; then
+        log_err "Invalid pathlen value '${pathlen}'. Use a non-negative integer (no leading zeros) or 'none'."
         return 1
     fi
     if [[ -n "$max_pl" ]]; then
-        if [[ "$pathlen" == "none" ]] || (( pathlen > max_pl )); then
+        if [[ "$pathlen" == "none" ]] || (( 10#$pathlen > 10#$max_pl )); then
             log_err "Requested pathlen '${pathlen}' exceeds parent CA limit (max allowed: ${max_pl})."
             return 1
         fi
@@ -1715,14 +1881,14 @@ create_intermediate_ca() {
     fi
 
     ask_subject_details "$def_c" "$def_o" || return
+    if [[ "$keep_key" == "true" && "$is_update" == "true" ]] && [[ "$CONF_C" != "$def_c" || "$CONF_O" != "$def_o" ]]; then
+        log_warn "Changing Subject (C/O) while renewing an Intermediate CA will break Issuer DN matching for previously signed certificates."
+    fi
 
     local enc=""
     if [[ "$keep_key" == "false" ]]; then
         enc=$(get_enc_opt "y") || return
     fi
-
-    local eff_key_type="$KEY_TYPE"
-    [[ "$keep_key" == "true" ]] && eff_key_type=$(detect_existing_key_type "certs/${base}.crt" "private/${base}.key")
 
     begin_staging || return 1
     local stg_cnf="${STAGING_DIR}/${base}.cnf"
@@ -1730,7 +1896,7 @@ create_intermediate_ca() {
     local stg_csr="${STAGING_DIR}/${base}.csr"
     local stg_crt="${STAGING_DIR}/${base}.crt"
 
-    generate_cnf inter "$cn" "" "$CONF_C" "$CONF_O" "$stg_cnf" "$eff_key_type" "$pathlen"
+    generate_cnf inter "$cn" "" "$CONF_C" "$CONF_O" "$stg_cnf" "" "$pathlen"
     prepare_key_for_req "$keep_key" "$base" "$stg_key" "$enc" "Intermediate CA" || return 1
 
     echo "Generating CSR..."
@@ -1758,9 +1924,9 @@ create_intermediate_ca() {
         return 1
     fi
 
-    commit_staged_artifacts "$is_update" "$keep_key" "$base" "$stg_cnf" "$stg_key" "$stg_csr" "$stg_crt"
+    commit_staged_artifacts "$is_update" "$keep_key" "$base" "$stg_cnf" "$stg_key" "$stg_csr" "$stg_crt" || return 1
     invalidate_ca_cache
-    echo "Intermediate CA ready: certs/${base}.crt"
+    log_ok "Intermediate CA ready: certs/${base}.crt"
 }
 
 create_leaf_cert() {
@@ -1885,6 +2051,7 @@ create_leaf_cert() {
     # Select eligible Signing CA (auto-detect previous issuer on update)
     echo "------------------------------------------------"
     local parent_crt=""
+    load_ca_cache
     if [[ "$is_update" == "true" && -f "certs/${base}.crt" ]]; then
         local prev_ca=""
         prev_ca=$(resolve_ca_chain "certs/${base}.crt" | head -n 1 || true)
@@ -1954,8 +2121,8 @@ create_leaf_cert() {
         return 1
     fi
 
-    commit_staged_artifacts "$is_update" "$keep_key" "$base" "$stg_cnf" "$stg_key" "$stg_csr" "$stg_crt"
-    echo "Certificate generated: certs/${base}.crt"
+    commit_staged_artifacts "$is_update" "$keep_key" "$base" "$stg_cnf" "$stg_key" "$stg_csr" "$stg_crt" || return 1
+    log_ok "Certificate generated: certs/${base}.crt"
 }
 
 create_mtls_menu() {
@@ -2024,16 +2191,18 @@ create_csr_external() {
                 return 1
             fi
             keep_key="true"
+            load_existing_metadata "$base" || true
         else
             log_err "Refusing to overwrite state for existing certificate '${base}'."
             return 1
         fi
     elif [[ -f "private/${base}.key" ]]; then
         keep_key=$(ask_key_action "CSR '${domain}'" "private/${base}.key" "true" "false") || return
+        load_existing_metadata "$base" || true
     fi
 
     collect_sans "$domain" "$csr_mode" || return
-    ask_subject_details "$DEFAULT_C" "$DEFAULT_O" || return
+    ask_subject_details "${PARSE_C:-$DEFAULT_C}" "${PARSE_O:-$DEFAULT_O}" || return
 
     local enc=""
     if [[ "$keep_key" == "false" ]]; then
@@ -2064,8 +2233,8 @@ create_csr_external() {
 
     local do_backup="false"
     [[ -f "csr/${base}.csr" || -f "config/${base}.cnf" || ( "$keep_key" == "false" && -f "private/${base}.key" ) ]] && do_backup="true"
-    commit_staged_artifacts "$do_backup" "$keep_key" "$base" "$stg_cnf" "$stg_key" "$stg_csr" ""
-    echo "CSR created: csr/${base}.csr"
+    commit_staged_artifacts "$do_backup" "$keep_key" "$base" "$stg_cnf" "$stg_key" "$stg_csr" "" || return 1
+    log_ok "CSR created: csr/${base}.csr"
 }
 
 import_signed_cert() {
@@ -2135,25 +2304,35 @@ import_signed_cert() {
 
     begin_staging || return 1
     local stg_crt="${STAGING_DIR}/${base}.crt"
-    if ! cp "$src_crt" "$stg_crt"; then
-        log_err "Failed to stage '${src_crt}'."
+    # Extract and normalize a single clean PEM certificate (strips extra bundle certs, CRLF, or read-only mode)
+    if ! openssl x509 -in "$src_crt" -out "$stg_crt" 2>/dev/null; then
+        log_err "Failed to normalize and stage '${src_crt}'."
         cleanup_staging
         return 1
     fi
 
     if [[ -f "certs/${base}.crt" ]]; then
-        backup_existing_files "certs/${base}.crt"
+        if ! backup_existing_files "certs/${base}.crt"; then
+            log_err "Backup failed. Aborting import; existing certificate left untouched."
+            cleanup_staging
+            return 1
+        fi
     fi
 
-    mv "$stg_crt" "certs/${base}.crt"
+    if ! mv -f "$stg_crt" "certs/${base}.crt"; then
+        log_err "Failed to install imported certificate 'certs/${base}.crt'."
+        cleanup_staging
+        return 1
+    fi
     cleanup_staging
     invalidate_ca_cache
-    echo "Signed certificate verified and imported: certs/${base}.crt"
+    log_ok "Signed certificate verified and imported: certs/${base}.crt"
 }
 
 create_keystore() {
-    ensure_dirs
+    ensure_dirs || return 1
     invalidate_ca_cache
+    load_ca_cache
 
     local leaf_crt
     leaf_crt=$(select_leaf "Select the Leaf Certificate to export:") || return
@@ -2193,6 +2372,10 @@ create_keystore() {
         local manual_ca
         manual_ca=$(select_ca all "Select the CA to include in the chain:") || return
         chain_cas=("$manual_ca")
+        # Also append the selected CA's own parent chain (e.g. Root CA above an Intermediate CA)
+        while IFS= read -r line; do
+            [[ -n "$line" ]] && chain_cas+=("$line")
+        done < <(resolve_ca_chain "certs/${manual_ca}")
     fi
 
     local chain_res
@@ -2245,12 +2428,15 @@ create_keystore() {
         return 1
     fi
 
-    mv "$stg_fullchain" "certs/${base}-fullchain.crt"
-    mv "$stg_p12" "keystores/${base}.p12"
+    if ! mv -f "$stg_fullchain" "certs/${base}-fullchain.crt" || ! mv -f "$stg_p12" "keystores/${base}.p12"; then
+        log_err "Failed to install exported fullchain or PKCS#12 keystore."
+        cleanup_staging
+        return 1
+    fi
     cleanup_staging
 
-    echo "Fullchain created: certs/${base}-fullchain.crt"
-    echo "PKCS#12 Keystore created: keystores/${base}.p12"
+    log_ok "Fullchain created: certs/${base}-fullchain.crt"
+    log_ok "PKCS#12 Keystore created: keystores/${base}.p12"
 }
 
 inventory_and_verify() {
@@ -2305,7 +2491,7 @@ inventory_and_verify() {
             local subj iss
             subj=$(get_cert_dn_field "$f" subject)
             iss=$(get_cert_dn_field "$f" issuer)
-            if [[ "$subj" == "$iss" ]]; then
+            if [[ -n "$subj" && "$subj" == "$iss" ]]; then
                 cert_type="Root CA"
                 chain_status="SELF-SIGNED"
             else
@@ -2338,8 +2524,9 @@ inventory_and_verify() {
 }
 
 revoke_and_gencrl() {
-    ensure_dirs
+    ensure_dirs || return 1
     invalidate_ca_cache
+    load_ca_cache
 
     local candidates=() line
     while IFS= read -r line; do
@@ -2367,7 +2554,7 @@ revoke_and_gencrl() {
     issuer_ca=$(resolve_ca_chain "certs/${target_crt}" | head -n 1 || true)
     if [[ -z "$issuer_ca" ]]; then
         log_warn "Could not automatically determine signing CA for '${target_crt}'."
-        issuer_ca=$(select_ca all "Select the signing CA to issue the CRL:" "signing_leaf") || return
+        issuer_ca=$(select_ca all "Select the signing CA to issue the CRL:" "signing_leaf" "$target_crt") || return
     else
         echo "Detected signing CA: ${issuer_ca}"
     fi
@@ -2399,24 +2586,33 @@ revoke_and_gencrl() {
     local stg_crl="${STAGING_DIR}/${ca_name}.crl"
     local md_name="${DIGEST#-}"
 
-    mkdir -p "$stg_db"
+    mkdir -p "$stg_db" || { cleanup_staging; return 1; }
     if [[ -d "$db_dir" ]]; then
-        cp -a "${db_dir}/." "$stg_db/"
+        cp -a "${db_dir}/." "$stg_db/" || { cleanup_staging; return 1; }
     fi
     [[ -f "${stg_db}/index.txt" ]] || : > "${stg_db}/index.txt"
     [[ -f "${stg_db}/crlnumber" ]] || echo "01" > "${stg_db}/crlnumber"
+
+    local esc_stg_db esc_issuer esc_ca_key
+    esc_stg_db=$(escape_cnf_value "$stg_db")
+    esc_issuer=$(escape_cnf_value "certs/${issuer_ca}")
+    esc_ca_key=$(escape_cnf_value "$ca_key")
 
     cat > "$ca_cnf" <<EOF
 [ca]
 default_ca = CA_default
 
 [CA_default]
-database = ${stg_db}/index.txt
-crlnumber = ${stg_db}/crlnumber
+database = ${esc_stg_db}/index.txt
+crlnumber = ${esc_stg_db}/crlnumber
 default_md = ${md_name}
 default_crl_days = ${CRL_DAYS}
-certificate = certs/${issuer_ca}
-private_key = ${ca_key}
+crl_extensions = crl_ext
+certificate = ${esc_issuer}
+private_key = ${esc_ca_key}
+
+[crl_ext]
+authorityKeyIdentifier = keyid:always
 EOF
 
     echo "Revoking certificate '${target_crt}'..."
@@ -2434,32 +2630,32 @@ EOF
     fi
 
     # Commit DB and CRL atomically only after both steps succeeded
-    mkdir -p "$db_dir"
-    cp -a "${stg_db}/." "$db_dir/"
-    mv "$stg_crl" "certs/${ca_name}.crl"
+    if ! mkdir -p "$db_dir" || ! cp -a "${stg_db}/." "$db_dir/" || ! mv -f "$stg_crl" "certs/${ca_name}.crl"; then
+        log_err "Failed to commit CRL database or CRL file."
+        cleanup_staging
+        return 1
+    fi
     cleanup_staging
-    echo "Certificate revoked and CRL updated: certs/${ca_name}.crl"
+    log_ok "Certificate revoked and CRL updated: certs/${ca_name}.crl"
 }
 
 # --- Interactive Menu ---
 
 show_menu() {
-    echo "------------------------------------------------"
-    echo "          PKI SWISSKNIFE - OPENSSL              "
-    echo "------------------------------------------------"
-    echo " 1) Create / Renew Root CA"
-    echo " 2) Create / Renew Intermediate CA"
-    echo " 3) Create / Renew HTTPS/TLS Cert (Server)"
-    echo " 4) Create / Renew mTLS Cert (Client / Dual)"
-    echo " 5) External CA CSR (Generate / Import Cert)"
-    echo " 6) Create Keystore (PKCS#12) & Fullchain"
-    echo " 7) Inventory & Verify Certificates"
-    echo " 8) Revoke Certificate & Generate CRL"
-    echo " 9) Check HTTPS Certificate Expiry (host:port)"
-    echo "10) Update Toolset"
-    echo " q) Quit"
-    echo "------------------------------------------------"
-    read -r -p "Choose desired task: " opt
+    print_header "PKI SwissKnife - Main Menu"
+    echo "   1) Create / Renew Root CA"
+    echo "   2) Create / Renew Intermediate CA"
+    echo "   3) Create / Renew HTTPS/TLS Cert (Server)"
+    echo "   4) Create / Renew mTLS Cert (Client / Dual)"
+    echo "   5) External CA CSR (Generate / Import Cert)"
+    echo "   6) Create Keystore (PKCS#12) & Fullchain"
+    echo "   7) Inventory & Verify Certificates"
+    echo "   8) Revoke Certificate & Generate CRL"
+    echo "   9) Check HTTPS Certificate Expiry (host:port)"
+    echo "  10) Update Suite (git pull --ff-only)"
+    echo "   q) Exit"
+    echo "================================================"
+    IFS= read -r -p "Select an option [1-10, q]: " opt
 }
 
 # --- Main Logic ---
@@ -2469,17 +2665,32 @@ init_config
 if (( $# > 0 )); then
     case "$1" in
         update)
+            if (( $# > 1 )); then
+                log_err "Too many arguments: $*"
+                show_help >&2
+                exit 1
+            fi
             update_repo "false"
             ;;
         https)
+            if (( $# > 3 )); then
+                log_err "Too many arguments: $*"
+                show_help >&2
+                exit 1
+            fi
             check_cert "${2:-}" "${3:-localhost}"
             ;;
         help|--help|-h)
+            if (( $# > 1 )); then
+                log_err "Too many arguments: $*"
+                show_help >&2
+                exit 1
+            fi
             show_help
             ;;
         *)
-            log_err "Invalid option: $1"
-            show_help
+            log_err "Unknown command '$1'."
+            show_help >&2
             exit 1
             ;;
     esac
@@ -2488,6 +2699,7 @@ else
         opt=""
         if ! show_menu; then
             echo ""
+            echo "Exiting..."
             exit 0
         fi
         case "$opt" in
@@ -2502,13 +2714,22 @@ else
             9)
                 host_in=""
                 port_in=""
-                read -r -p "Host [localhost]: " host_in || continue
-                read -r -p "Port to check: " port_in || continue
-                check_cert "$port_in" "${host_in:-localhost}"
+                read -r -p "Host or host:port [localhost]: " host_in || continue
+                host_in=$(trim_ws "${host_in:-localhost}")
+                if [[ "$host_in" =~ ^\[([0-9a-fA-F:]+)\]:([0-9]+)$ ]] || ( [[ "$host_in" == *:* ]] && ! is_ipv6 "$host_in" ); then
+                    check_cert "$host_in"
+                else
+                    read -r -p "Port to check: " port_in || continue
+                    port_in=$(trim_ws "$port_in")
+                    check_cert "$port_in" "$host_in"
+                fi
                 ;;
             10) update_repo "true" ;;
-            [Qq]) exit 0 ;;
-            *) log_err "Invalid option." ;;
+            [Qq])
+                echo "Exiting..."
+                exit 0
+                ;;
+            *) log_err "Invalid option '$opt'." ;;
         esac
         echo ""
     done

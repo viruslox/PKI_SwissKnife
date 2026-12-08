@@ -1,13 +1,11 @@
-# Ignore everything
+# Ignore everything by default
 *
 
 # Whitelist directories (to allow traversing)
 !*/
 
-# Whitelist scripts, tests, and project files
+# Whitelist scripts, documentation, and repository metadata
 !*.sh
-!tests/
-!tests/*.sh
 !README.md
 !LICENSE
 !.gitignore

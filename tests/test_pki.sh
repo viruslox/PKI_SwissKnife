@@ -151,10 +151,22 @@ else
     pass "Invalid DIGEST rejected at startup"
 fi
 
+if DIGEST=hex "$SCRIPT" help >/dev/null 2>&1; then
+    fail "Non-digest openssl flag DIGEST=hex should be rejected"
+else
+    pass "Non-digest openssl flag DIGEST=hex rejected at startup"
+fi
+
 if "$SCRIPT" https 99999 >/dev/null 2>&1; then
     fail "Invalid port should be rejected"
 else
     pass "Invalid port rejected"
+fi
+
+if "$SCRIPT" https :443 >/dev/null 2>&1; then
+    fail "Empty host ':443' should be rejected"
+else
+    pass "Empty host ':443' rejected"
 fi
 
 if "$SCRIPT" </dev/null >/dev/null 2>&1; then
@@ -241,6 +253,8 @@ OUT=$(run_pty -- 3 c "127.0.0.01" q)
 assert_contains "$OUT" "malformed IPv4" "IPv4 with leading zero rejected"
 OUT=$(run_pty -- 3 c "999.999.999.999" q)
 assert_contains "$OUT" "malformed IPv4" "Numeric-only invalid IPv4 rejected"
+OUT=$(run_pty -- 3 c "app-fullchain" q)
+assert_contains "$OUT" "reserved suffix" "Reserved -fullchain name suffix rejected"
 OUT=$(run_pty -- 3 c "bad.lan" n a 1 'foo$bar.lan' a 1 '*.*.bad.lan' a 2 ':::bad' d 3 n n q)
 assert_contains "$OUT" "not a valid DNS SAN" "Invalid DNS SANs (\$ and *.*) rejected"
 assert_contains "$OUT" "not a valid IPv4 or IPv6" "Malformed IPv6 rejected in SAN prompt"
@@ -355,7 +369,15 @@ APP_LINE=$(grep "app.lan.crt" <<< "$INV_OUT" || true)
 assert_contains "$APP_LINE" "REVOKED" "Inventory reports revoked cert as REVOKED (not VALID/OK)"
 ENC_LINE=$(grep "encleaf.lan.crt" <<< "$INV_OUT" || true)
 assert_contains "$ENC_LINE" "VALID" "Inventory reports unrevoked cert as VALID"
-assert_contains "$ENC_LINE" "OK" "Inventory reports unrevoked cert chain as OK"
+assert_contains "$ENC_LINE" " OK " "Inventory reports unrevoked cert chain as OK"
+
+# 18b. Revoking Intermediate CA propagates REVOKED status to its child leaf certs!
+INTER_IDX=$(index_in_list "InterZero.crt" "${CANDIDATES[@]}")
+OUT=$(run_pty -- 8 "$INTER_IDX" y rootpass rootpass q)
+assert_file "certs/Corp Root CA.crl" "Root CRL generated when revoking InterZero" "$OUT"
+INV_OUT=$(run_pty -- 7 q)
+ENC_LINE_AFTER=$(grep "encleaf.lan.crt" <<< "$INV_OUT" || true)
+assert_contains "$ENC_LINE_AFTER" "REVOKED" "Revoking Intermediate CA marks child leaf cert as REVOKED"
 
 # 19. After Root CA REKEY, strict resolve_ca_chain must NOT falsely match old certs
 OUT=$(run_pty -- 1 u 1 n y n n q)
